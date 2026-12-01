@@ -16,15 +16,18 @@ export interface TranscriptDoc {
   _cache?: unknown;
 }
 
+// A node of the segments tree. Sections nest one layer further via `sections`
+// (subsections); a node without them is a leaf.
 export interface Section {
-  kind: string; // content | exercise | break
+  kind: string; // content | exercise | break | off-air | exercise-start | exercise-break | exercise-review
   title: string;
   start: number;
   end: number;
+  sections?: Section[];
 }
 
 export interface Segment {
-  kind: string; // icebreaker | episode
+  kind: string; // icebreaker | episode | off-air | break
   title: string;
   start: number;
   end: number;

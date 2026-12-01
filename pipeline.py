@@ -49,12 +49,15 @@ edit stages are all cached/skipped automatically):
                    key comes from MISTRAL_API_KEY or OPENAI_API_KEY
                    (transient failures are retried up to 10 attempts; fatal ones like
                    an out-of-balance API exit immediately with an informative error)
-                   -> segments.json (intermediate format: segments > sections; days are
-                   never guessed -- with --config each video is one day given by the
-                   config entry's title, single-video runs get no day level)
+                   -> segments.json (intermediate format: a segments > sections >
+                   subsections tree; "break"/"off-air" nodes are removed from the
+                   outputs at any level; days are never guessed -- with --config each
+                   video is one day given by the config entry's title, single-video
+                   runs get no day level)
   4. edit        : segments.json -> keyframe-exact cuts -> mp4 + rebased .srt
-                   -> per-segment mp4 outputs with break sections removed,
-                      plus the original mp4 with subtitles applied.
+                   -> per-segment mp4 outputs with break/off-air parts removed
+                      (at any level of the tree), plus the original mp4 with
+                      subtitles applied.
                    Each range is cut with -c copy from the exact PTS of the nearest
                    keyframe (raw.mp4 is probed once, right after download, cached in
                    workdir/keyframes.json; the cache is fingerprint-bound to raw.mp4,
@@ -1300,6 +1303,13 @@ def step_transcribe(workdir: Path, model: str, language: str | None,
 # Stage 3: hierarchical segmentation via pi oneshot (Mistral-Large-3, medium effort)
 # --------------------------------------------------------------------------- #
 
+# Node kinds that are cut from every edited output, at ANY level of the
+# segments > sections > subsections tree. "exercise-break" is deliberately NOT
+# one of them: it belongs to the exercise and stays in the output.
+REMOVED_KINDS = {"break", "off-air"}
+# Tree depth below the top-level segments: sections (depth 1) > subsections (2).
+MAX_SECTION_DEPTH = 2
+
 SEGMENT_PROMPT = """\
 You are segmenting a recorded workshop/training video into a hierarchy. Find the
 initial cut points from the transcript below, then fine-tune them visually (see
@@ -1318,18 +1328,35 @@ TRANSCRIPT (timestamps are in the original video):
 
 TASK:
 {day_mode}
-Segment the video hierarchically into exactly two levels:
-  1. segments  - top-level parts of the video, of kind "icebreaker" or "episode"
-                 (an episode = one main session/talk).
-  2. sections  - parts inside a segment: the parts of an episode before/after an
-                 exercise, the exercise itself, and the break time itself.
-                 Each section has kind: "content" | "exercise" | "break".
-                 "break" sections are the break/lunch times that should be REMOVED.
+Segment the video hierarchically into exactly three levels:
+  1. segments    - top-level parts of the video, of kind "icebreaker" | "episode" |
+                   "off-air" | "break".
+                   - "episode" = one main session/talk; "icebreaker" = the welcome
+                     before the first episode.
+                   - "off-air" = a long silent stretch shown with a title card at
+                     its beginning and end (e.g. between major parts or overnight).
+                   - a "break" at the TOP level is a break BETWEEN episodes: make it
+                     its own top-level segment, do NOT nest it inside an episode.
+  2. sections    - parts inside a segment, of kind "content" | "exercise" | "break".
+                   A "break" section is a break/lunch INSIDE a segment. Breaks may
+                   appear at any level -- top level between episodes, or nested
+                   inside a segment -- wherever the break actually is.
+  3. subsections - one layer further inside a section, partitioning it:
+                   - an "exercise" section is subdivided into "exercise-start"
+                     (the instructions are given), "exercise-break" (participants
+                     work on their own) and "exercise-review" (the results are
+                     reviewed);
+                   - every other section is subdivided into "content" | "break"
+                     subsections.
+
+REMOVED FROM THE EDITED OUTPUTS: every node of kind "break" or "off-air", at ANY
+level of the tree, is cut out. "exercise-break" is NOT removed -- it belongs to
+the exercise and stays in the output.
 
 RULES:
 - All times are in SECONDS in the original video (numbers, not strings).
-- segments/sections must be contiguous and non-overlapping; sections must exactly
-  partition their parent segment (section.start == previous section.end).
+- Nodes at each level must be contiguous and non-overlapping; children must exactly
+  partition their parent (child.start == previous child.end).
 - Anchor every boundary first to a transcript timestamp (use the timestamp of the
   line where the topic changes). Round to whole seconds. After visual fine-tuning,
   boundary times should sit on video keyframes where possible (see KEYFRAME CUTS).
@@ -1369,17 +1396,28 @@ conforming to this schema:
 {{
   "segments": [
     {{
-      "kind": "icebreaker" | "episode",
+      "kind": "icebreaker" | "episode" | "off-air" | "break",
       "title": "...",
       "start": 0,
       "end": 5400,
       "sections": [
-        {{"kind": "content" | "exercise" | "break", "title": "...", "start": 0, "end": 1800}}
+        {{
+          "kind": "content" | "exercise" | "break",
+          "title": "...",
+          "start": 0,
+          "end": 1800,
+          "sections": [
+            {{"kind": "content" | "break" | "exercise-start" | "exercise-break" | "exercise-review",
+              "title": "...", "start": 0, "end": 600}}
+          ]
+        }}
       ]
     }}
   ]
 }}
 ```
+Subsections ("sections" of a section) are optional: a section without them is a
+leaf. Do not nest deeper than three levels.
 """
 
 
@@ -1418,9 +1456,10 @@ def build_segment_prompt(workdir: Path, segments: list[dict],
             "  (times in seconds; each [start, end] pair is one silent stretch of the\n"
             "  audio). READ that file, e.g.:\n"
             "      python3 -c \"import json; print(json.load(open('silences.json'))['silences'])\"\n"
-            "  Use it where it helps: a long silent stretch usually IS a break/lunch, so\n"
-            "  \"break\" sections should cover the detected silences, and a boundary that\n"
-            "  lands inside a long silence is a safe cut point. Do NOT run ffmpeg\n"
+            "  Use it where it helps: a long silent stretch usually IS a break/lunch or\n"
+            "  an off-air stretch, so \"break\"/\"off-air\" nodes should cover the detected\n"
+            "  silences, and a boundary that lands inside a long silence is a safe cut\n"
+            "  point. Do NOT run ffmpeg\n"
             "  silencedetect again, and NEVER create, overwrite or delete silences.json\n"
             "  or any other pipeline file."
         )
@@ -1467,7 +1506,7 @@ def build_segment_prompt(workdir: Path, segments: list[dict],
         day_mode = (
             f'CONTEXT: this video is "{day_title}" of a multi-day event. The day is '
             f'already determined -- do NOT create, guess or label day boundaries; '
-            f'segment only the segments/sections within this video.\n'
+            f'segment only the segments/sections/subsections within this video.\n'
         )
     return SEGMENT_PROMPT.format(
         day_mode=day_mode, kf_note=kf_note, silence_note=silence_note, sandbox_note=sandbox_note,
@@ -1837,9 +1876,9 @@ def step_segment(workdir: Path, model: str, effort: str, pi_bin: str,
                  mock_segments: Path | None, day_title: str | None = None,
                  sandbox: str = "auto", acct: Accounting | None = None, *,
                  provider: str = "mistral") -> dict:
-    """Segment one video into segments > sections. day_title (config mode only) is
-    the day this video belongs to, given by the caller -- passed to the prompt as
-    context; the model never guesses days."""
+    """Segment one video into a segments > sections > subsections tree. day_title
+    (config mode only) is the day this video belongs to, given by the caller --
+    passed to the prompt as context; the model never guesses days."""
     segments_json = workdir / "segments.json"
     transcript_json = workdir / "transcript.json"
     source = mock_segments if mock_segments else transcript_json
@@ -1939,9 +1978,9 @@ def step_segment(workdir: Path, model: str, effort: str, pi_bin: str,
     (workdir / ".edit-done").unlink(missing_ok=True)
     write_stage_json(segments_json, data)
     segs = segments_of(data)
-    n_sec = sum(len(s["sections"]) for s in segs)
-    n_break = sum(1 for s in segs for sec in s["sections"] if sec["kind"] == "break")
-    log(f"segment: {len(segs)} segments, {n_sec} sections ({n_break} breaks) -> segments.json"
+    n_nodes, n_removed = _tree_stats([c for s in segs for c in s.get("sections", [])])
+    log(f"segment: {len(segs)} segments, {n_nodes} section(s) "
+        f"({n_removed} break/off-air removed) -> segments.json"
         + (f' [day: {day_title}]' if day_title else ""))
     return data
 
@@ -1965,29 +2004,53 @@ def segments_of(data: dict) -> list[dict]:
     return [s for d in data.get("days", []) for s in d.get("segments", [])]
 
 
+def _tree_stats(nodes: list[dict]) -> tuple[int, int]:
+    """(node count, removed count) of a node list, recursing into children."""
+    n = removed = 0
+    for node in nodes:
+        n += 1
+        if node.get("kind") in REMOVED_KINDS:
+            removed += 1
+        c, r = _tree_stats(node.get("sections") or [])
+        n += c
+        removed += r
+    return n, removed
+
+
+def _normalize_tree_node(node: dict, lo: float, hi: float, depth: int) -> dict:
+    """Normalize one node of the segmentation tree, clamped to [lo, hi]; its
+    children ("sections") are normalized recursively, up to MAX_SECTION_DEPTH
+    levels deep (deeper children are dropped, the node becomes a leaf)."""
+    node = dict(node)
+    node.setdefault("kind", "episode" if depth == 0 else "content")
+    start = max(lo, min(float(node.get("start", lo)), hi))
+    end = min(hi, max(float(node.get("end", start)), start))
+    if depth == 0 and end <= start:
+        end = min(start + 1.0, hi)
+    node["start"], node["end"] = start, end
+    children = []
+    if depth < MAX_SECTION_DEPTH:
+        for child in node.get("sections") or []:
+            c = _normalize_tree_node(child, start, end, depth + 1)
+            if c["end"] > c["start"]:
+                children.append(c)
+    if children:
+        node["sections"] = children
+    else:
+        node.pop("sections", None)
+    return node
+
+
 def validate_segments(data: dict, duration: float) -> dict:
-    """Normalize + sanity-check the intermediate format ({"segments": [...]});
-    clamps to the video duration. Accepts the legacy days>segments shape too."""
+    """Normalize + sanity-check the intermediate format: {"segments": [...]} as a
+    tree of segments > sections > subsections, clamped to the video duration.
+    Accepts the legacy days>segments shape too."""
     segs: list[dict] = []
     for seg in segments_of(data):
-        seg = dict(seg)
-        seg.setdefault("kind", "episode")
-        seg["start"] = max(0.0, min(float(seg.get("start", 0)), duration))
-        seg["end"] = min(float(seg.get("end", duration)), duration)
-        if seg["end"] <= seg["start"]:
-            seg["end"] = min(seg["start"] + 1, duration)
-        sections = []
-        for sec in seg.get("sections", []):
-            sec = dict(sec)
-            sec.setdefault("kind", "content")
-            sec["start"] = max(seg["start"], min(float(sec.get("start", seg["start"])), seg["end"]))
-            sec["end"] = min(seg["end"], max(float(sec.get("end", sec["start"])), sec["start"]))
-            if sec["end"] > sec["start"]:
-                sections.append(sec)
-        if not sections:
-            sections = [{"kind": "content", "title": seg.get("title", "segment"),
-                         "start": seg["start"], "end": seg["end"]}]
-        seg["sections"] = sections
+        seg = _normalize_tree_node(seg, 0.0, duration, 0)
+        if not seg.get("sections") and seg.get("kind") not in REMOVED_KINDS:
+            seg["sections"] = [{"kind": "content", "title": seg.get("title", "segment"),
+                                "start": seg["start"], "end": seg["end"]}]
         segs.append(seg)
     if not segs:
         segs = [{"kind": "episode", "title": "video", "start": 0.0, "end": duration,
@@ -2010,23 +2073,39 @@ def hms(t: float) -> str:
     return fmt_hms(float(t))
 
 
+def kept_ranges(node: dict, keyframes: list[list[float]] | None = None
+                ) -> list[tuple[float, float]]:
+    """The ranges of `node` that survive the edit, as (start, stop) in raw-video
+    seconds: a node of a removed kind ("break"/"off-air") contributes nothing at
+    any level of the tree; a node with children contributes its children's kept
+    ranges; a leaf contributes its own range."""
+    if node.get("kind") in REMOVED_KINDS:
+        return []
+    children = node.get("sections") or []
+    if children:
+        out: list[tuple[float, float]] = []
+        for c in children:
+            out.extend(kept_ranges(c, keyframes))
+        return out
+    s, e = snap_range_start(float(node["start"]), float(node["end"]), keyframes)
+    return [(s, e)] if e > s else []
+
+
 def ranges_for_segment(seg: dict, keyframes: list[list[float]] | None = None
                        ) -> list[tuple[float, float]]:
-    """Non-break section ranges of one segment, as (start, stop) in raw-video seconds.
+    """Kept ranges of one top-level segment, as (start, stop) in raw-video seconds.
+    A top-level removed node ("break"/"off-air" between episodes) yields nothing.
 
     With `keyframes`, each start is moved to the nearest keyframe that is still before
     the range's stop -- a stream-copied cut can only begin on a keyframe, so the
     request has to move somewhere, and the distance is logged so a large move (a
     boundary the segmenter placed badly) is visible.
     """
-    out: list[tuple[float, float]] = []
-    for sec in seg["sections"]:
-        if sec["kind"] == "break":
-            continue
-        s, e = snap_range_start(float(sec["start"]), float(sec["end"]), keyframes)
-        if e > s:
-            out.append((s, e))
+    if seg.get("kind") in REMOVED_KINDS:
+        return []
+    out = kept_ranges(seg, keyframes)
     if not out:
+        # everything inside was removed: keep the segment's own range, as before
         s, e = snap_range_start(float(seg["start"]), float(seg["end"]), keyframes)
         if e > s:
             out.append((s, e))
@@ -2050,14 +2129,19 @@ def snap_range_start(s: float, e: float, keyframes: list[list[float]] | None
 
 def build_output_ranges(data: dict, combined: bool,
                         keyframes: list[list[float]] | None = None) -> list[dict]:
-    """One output per segment (only its non-break sections), plus optionally one
-    combined output with every break removed."""
+    """One output per top-level segment that is not itself removed (a top-level
+    "break"/"off-air" segment produces no output), holding that segment's kept
+    leaf ranges; plus optionally one combined output with every removed part cut."""
     outputs = []
     every_range: list[tuple[float, float]] = []
-    for seg_idx, seg in enumerate(segments_of(data), 1):
+    n = 0
+    for seg in segments_of(data):
         ranges = ranges_for_segment(seg, keyframes)
+        if not ranges:
+            continue
+        n += 1
         outputs.append({
-            "output": f"{seg_idx:02d}-{slugify(seg.get('title', seg['kind']))}.mp4",
+            "output": f"{n:02d}-{slugify(seg.get('title', seg['kind']))}.mp4",
             "ranges": ranges,
         })
         every_range.extend(ranges)
@@ -2405,19 +2489,27 @@ def align_output(out_mp4: Path, raw_mp4: Path, ranges: list[tuple[float, float]]
     return worst
 
 
+def _chapter_lines(nodes: list[dict], lines: list[str], depth: int) -> None:
+    pad = "  " * depth
+    for node in nodes:
+        marker = " (REMOVED)" if node.get("kind") in REMOVED_KINDS else ""
+        lines.append(f"{pad}- {node.get('kind')}: {node.get('title','')} "
+                     f"[{hms(node['start'])}-{hms(node['end'])}]{marker}")
+        _chapter_lines(node.get("sections") or [], lines, depth + 1)
+
+
 def write_chapters(data: dict, outdir: Path, day_title: str | None = None) -> None:
-    """Human/ffmpeg-readable chapter list derived from the intermediate format.
+    """Human/ffmpeg-readable chapter list derived from the intermediate format
+    (the whole segments > sections > subsections tree, indented by depth).
     day_title (config mode) is the day this video belongs to, given by the config."""
     lines = []
     if day_title:
         lines.append(f"# {day_title}")
     for seg_idx, seg in enumerate(segments_of(data), 1):
+        marker = " (REMOVED)" if seg.get("kind") in REMOVED_KINDS else ""
         lines.append(f"segment {seg_idx} ({seg.get('kind')}): {seg.get('title','')} "
-                     f"[{hms(seg['start'])}-{hms(seg['end'])}]")
-        for sec in seg["sections"]:
-            marker = " (REMOVED)" if sec["kind"] == "break" else ""
-            lines.append(f"  - {sec.get('kind')}: {sec.get('title','')} "
-                         f"[{hms(sec['start'])}-{hms(sec['end'])}]{marker}")
+                     f"[{hms(seg['start'])}-{hms(seg['end'])}]{marker}")
+        _chapter_lines(seg.get("sections") or [], lines, 1)
     (outdir / "chapters.txt").write_text("\n".join(lines) + "\n")
 
 
@@ -2470,7 +2562,7 @@ def step_edit(workdir: Path, data: dict, subs: str, reencode: bool, combined: bo
     for entry in outputs:
         name, ranges = entry["output"], entry["ranges"]
         if not ranges:
-            log(f"edit: WARNING no non-break ranges for {name}, skipping")
+            log(f"edit: WARNING no kept ranges for {name}, skipping")
             continue
         mp4 = outdir / name
         cut_ranges[name] = render_ranges(workdir, mp4, ranges, reencode)

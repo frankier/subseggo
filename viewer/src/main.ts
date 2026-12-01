@@ -1,8 +1,8 @@
 import '../public/styles.css';
-import { SegmentsView, type DayData } from './segments';
+import { leafSections, SegmentsView, type DayData } from './segments';
 import { SeekBar } from './seekbar';
 import { SubtitleView } from './subtitles';
-import { configDays, type Cue, type Segment, type SegmentsDoc, type TranscriptDoc, type ViewerConfig } from './types';
+import { configDays, type Cue, type Section, type Segment, type SegmentsDoc, type TranscriptDoc, type ViewerConfig } from './types';
 import { activeIndex, fetchJson, fmtTime, joinUrl } from './util';
 import { createPlayer, PLAYER_STATE, type PlayerHandle } from './youtube';
 
@@ -42,6 +42,23 @@ function normalizeCues(raw: unknown): Cue[] {
     .sort((a, b) => a.start - b.start);
 }
 
+// Sections nest one layer further (subsections); normalized recursively, so the
+// tree can be day > segment > section > subsection deep.
+function normalizeSections(raw: unknown): Section[] {
+  if (!Array.isArray(raw)) return [];
+  return (raw as Record<string, unknown>[])
+    .filter((x): x is Record<string, unknown> & { start: number; end: number } =>
+      !!x && isNum(x.start) && isNum(x.end))
+    .map((x) => ({
+      kind: String(x.kind ?? 'content'),
+      title: String(x.title ?? ''),
+      start: x.start,
+      end: x.end,
+      sections: normalizeSections(x.sections),
+    }))
+    .sort((a, b) => a.start - b.start);
+}
+
 function normalizeSegments(raw: unknown): Segment[] {
   if (!Array.isArray(raw)) throw new Error('segments.json: "segments" is not an array');
   return (raw as Record<string, unknown>[])
@@ -51,16 +68,7 @@ function normalizeSegments(raw: unknown): Segment[] {
       title: String(s.title ?? ''),
       start: s.start,
       end: s.end,
-      sections: (Array.isArray(s.sections) ? s.sections : [])
-        .filter((x): x is Record<string, unknown> & { start: number; end: number } =>
-          !!x && isNum((x as Record<string, unknown>).start) && isNum((x as Record<string, unknown>).end))
-        .map((x) => ({
-          kind: String(x.kind ?? 'content'),
-          title: String(x.title ?? ''),
-          start: x.start,
-          end: x.end,
-        }))
-        .sort((a, b) => a.start - b.start),
+      sections: normalizeSections(s.sections),
     }))
     .sort((a, b) => a.start - b.start);
 }
@@ -132,7 +140,7 @@ async function main(): Promise<void> {
       onSeek: seek,
     });
     segmentsView.setActiveDay(i);
-    const sections = activeSegments.flatMap((s) => s.sections);
+    const sections = leafSections(activeSegments);
     const end = activeSegments.length > 0 ? Math.max(...activeSegments.map((s) => s.end)) : 0;
     seekBar.render(sections, end);
     if (dayData[i].error) showError(`day ${i + 1} (${dayData[i].day.title ?? ''}): ${dayData[i].error}`);

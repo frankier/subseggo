@@ -2,8 +2,9 @@
 
 Client-side-only viewer for the **unsegmented** YouTube video: the original video
 plays in a control-less YouTube embed while `transcript.json` drives a synced
-subtitle panel and `segments.json` drives a foldable day > segment > section
-tree plus a colored seek bar. No backend; the built `dist/` is a plain static site.
+subtitle panel and `segments.json` drives a foldable day > segment > section >
+subsection tree plus a colored seek bar. No backend; the built `dist/` is a plain
+static site.
 
 ## Usage
 
@@ -39,7 +40,9 @@ or the single-video shortcut (one implicit day rooted at the site root):
 
 Each day's `dir` (relative to the site root, default `.`) must contain that day's
 `transcript.json` (`{"segments": [{start, end, text, speaker_id}]}`) and
-`segments.json` (`{"segments": [{kind, title, start, end, sections: [...]}]}`).
+`segments.json` (`{"segments": [{kind, title, start, end, sections: [...]}]}`;
+sections may nest one more level via their own `sections`, e.g. an `exercise`
+section subdivides into `exercise-start`/`exercise-break`/`exercise-review`).
 Per-day `transcriptUrl`/`segmentsUrl` can override the file locations.
 
 The days become the top level of the segments hierarchy: clicking a day loads its
@@ -60,14 +63,16 @@ config shape), e.g. `DATA_DIR=../work/my-video npm run bundle`.
   (`cc_load_policy=0`) — subtitles come only from `transcript.json`. Transport
   is the viewer's own play/pause button, a custom seek bar, and a clock showing
   time relative to the start of the current segment ("episode").
-- Seek bar: one colored block per section, colors shared with the segment
-  overview badges, hover tooltip with `kind: title`, click to seek.
+- Seek bar: one colored block per leaf section (the deepest level, so nested
+  sections don't overlap), colors shared with the segment overview badges, hover
+  tooltip with `kind: title`, click to seek.
 - Transcript: prev/next cue buttons, cue timestamps relative to the episode start
   (only visible while hovering/focusing the list), and a Follow toggle (default
   on) that keeps the active cue scrolled into view.
-- Segments tree: day > segment > section, durations in minutes (`<1 min` under a
-  minute), foldable; refolds as playback moves so only the path to the current
-  segment is expanded — that path cannot be folded.
+- Segments tree: day > segment > section > subsection, durations in minutes
+  (`<1 min` under a minute), foldable (sections with subsections too); refolds as
+  playback moves so only the path to the current segment is expanded — that path
+  cannot be folded.
 - Theme: follows `prefers-color-scheme`; the subtle header toggle overrides it
   and persists in `localStorage`.
 
@@ -76,9 +81,9 @@ config shape), e.g. `DATA_DIR=../work/my-video npm run bundle`.
 ```
 src/main.ts       boot: theme, config + per-day data loading, player wiring, sync loop
 src/youtube.ts    YouTube IFrame API loader + control-less player wrapper
-src/seekbar.ts    custom seek bar (section blocks, tooltips, playhead)
+src/seekbar.ts    custom seek bar (leaf-section blocks, tooltips, playhead)
 src/subtitles.ts  cue list, current cue, follow mode, prev/next cue jumping
-src/segments.ts   day > segment > section tree with folding + jumping
+src/segments.ts   day > segment > section > subsection tree with folding + jumping
 src/util.ts       time/duration formatting, url joining, stepping helpers
 scripts/build.mjs dev build / watch+serve / production bundle into dist/
 scripts/serve.mjs static server for dist/
