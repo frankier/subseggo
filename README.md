@@ -325,6 +325,54 @@ tarball; pi needs ≥ 22.19, yt-dlp uses it as JS runtime) + `uv` + `pi`
 (`npm i -g @earendil-works/pi-coding-agent@1.5.2`). Entrypoint is
 `uv run --script /app/pipeline.py`, so all script args pass straight through.
 
+## Publishing
+
+Two scripts turn the pipeline's `--config` outputs into published artifacts. Both
+take the same event TOML as `pipeline.py --config` and resolve each day's workdir
+the same way (`workdir=` if given, else `<workdir_root>/<slug(title)>`).
+
+**Viewer page** — `publish_subseggo_viewer.py` collates the per-day workdirs into
+one directory that is a complete, ready-to-upload static site for the `viewer/`
+app (built on demand with `npm run bundle` unless `--no-build`):
+
+```sh
+uv run --script publish_subseggo_viewer.py event.toml dist-site/ --title "PySciComp 2025"
+```
+
+`dist-site/` gets the bundled viewer plus `config.json` (`{"days": [{title,
+videoId, dir}]}`), `days/<slug>/{transcript.json, segments.json}` and the
+`out/chapters.txt` / sync / align reports per day, `api-usage.csv`, and a
+`manifest.json` audit trail. `--with-videos` also copies the cut mp4s + srt
+sidecars into `days/<slug>/videos/`; `--data-only` writes only the data files
+(into an already-built `viewer/dist`). Serve over http from any static host
+(`python3 -m http.server -d dist-site/` works); `?day=<index|title>` preselects a
+day. Days sourced from a local `path=` have no YouTube id — pass
+`--video-id <slug>=VIDEO_ID` for those.
+
+**YouTube** — `publish_youtube.py` uploads each day's kept segment videos
+(`out/<NN>-<slug>.mp4`, or the `subs-` variant when subtitles were embedded;
+`--no-subs` picks the plain cut) into a playlist via the YouTube Data API, and
+gives every video a chapter-formatted description:
+
+```sh
+uv run --script publish_youtube.py event.toml --playlist-title "PySciComp 2025" \
+    --privacy unlisted --viewer-url "https://example.com/dist-site/"
+```
+
+`--playlist-title T` reuses the channel's existing playlist named T or creates
+it; `--playlist-id ID` targets an existing playlist. Videos already in the
+playlist (by title) are skipped, so re-running after a failure resumes cleanly.
+The description ends with a `Chapters:` block of `M:SS title` lines (first
+chapter at `0:00`) built from the segment's kept sections/subsections mapped onto
+the cut video's timeline — removed breaks shift later chapters, exactly like the
+rebased `.srt`. Auth is an OAuth installed-app flow: `--client-secrets` (or
+`SUBSEGGO_YT_CLIENT_SECRETS` / `GOOGLE_CLIENT_SECRETS_FILE`, default
+`./client_secret.json`) plus a cached token at `--token` (or `SUBSEGGO_YT_TOKEN`,
+default `~/.config/subseggo/youtube-token.json`). `--dry-run` prints the whole
+plan (files, titles, chapter descriptions) with no credentials. Options: `--day
+SLUG_OR_TITLE` (repeatable), `--workdir-root`, `--privacy public|unlisted|private`
+(default `unlisted`, also used for a newly created playlist).
+
 ## Intermediate format (`segments.json`)
 
 ```json

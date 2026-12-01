@@ -76,3 +76,7 @@ title = "Day 2"
 url = "https://www.youtube.com/watch?v=DAY3_VIDEO_ID"
 title = "Day 3"
 subs = "sidecar"                                         # per-day override of a global option
+
+# After the pipeline has run, publish from this same file:
+#   uv run --script publish_subseggo_viewer.py event.toml dist-site/
+#   uv run --script publish_youtube.py event.toml --playlist-title "My Event" --dry-run
