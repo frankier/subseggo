@@ -25,6 +25,7 @@ declare global {
       pauseVideo(): void;
       getPlayerState(): number;
       loadVideoById(options: { videoId: string; startSeconds?: number }): void;
+      unloadModule(module: string): void;
       destroy(): void;
     }
   }
@@ -93,6 +94,9 @@ export async function createPlayer(
       },
       events: {
         onReady: () => {
+          // cc_load_policy=0 only hides captions at load; unload the captions
+          // module entirely so manual and auto captions can never render.
+          player.unloadModule('captions');
           handlers.onReady?.(handle);
           resolve(handle);
         },
@@ -106,7 +110,11 @@ export async function createPlayer(
       play: () => player.playVideo(),
       pause: () => player.pauseVideo(),
       getState: () => player.getPlayerState(),
-      loadVideo: (v, t) => player.loadVideoById({ videoId: v, startSeconds: t }),
+      loadVideo: (v, t) => {
+        player.loadVideoById({ videoId: v, startSeconds: t });
+        // reloading a video can restore the captions module
+        player.unloadModule('captions');
+      },
     };
   });
 }
