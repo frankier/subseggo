@@ -20,6 +20,10 @@
   --c-exercise-fg: #f0a9e0;
   --c-break: #454545;
   --c-break-fg: #d8d8d8;
+  --c-off-air: #2b2b2e;
+  --c-off-air-fg: #b8b8c0;
+  --c-exercise-review: #5c2f52;
+  --c-exercise-review-fg: #f5c9e8;
 }
 
 :root[data-theme="light"] {
@@ -44,6 +48,10 @@
   --c-exercise-fg: #7a1f6d;
   --c-break: #e2e2e2;
   --c-break-fg: #444444;
+  --c-off-air: #d6d6da;
+  --c-off-air-fg: #333338;
+  --c-exercise-review: #eec9e4;
+  --c-exercise-review-fg: #7a1f6d;
 }
 
 @media (prefers-color-scheme: light) {
@@ -171,11 +179,19 @@ main {
 .k-content { background: var(--c-content); }
 .k-exercise { background: var(--c-exercise); }
 .k-break { background: var(--c-break); }
+.k-off-air { background: var(--c-off-air); }
+.k-exercise-start { background: var(--c-exercise); }
+.k-exercise-break { background: var(--c-break); }
+.k-exercise-review { background: var(--c-exercise-review); }
 .badge.k-icebreaker { color: var(--c-icebreaker-fg); }
 .badge.k-episode { color: var(--c-episode-fg); }
 .badge.k-content { color: var(--c-content-fg); }
 .badge.k-exercise { color: var(--c-exercise-fg); }
 .badge.k-break { color: var(--c-break-fg); }
+.badge.k-off-air { color: var(--c-off-air-fg); }
+.badge.k-exercise-start { color: var(--c-exercise-fg); }
+.badge.k-exercise-break { color: var(--c-break-fg); }
+.badge.k-exercise-review { color: var(--c-exercise-review-fg); }
 
 .subtitle-controls {
   display: flex;

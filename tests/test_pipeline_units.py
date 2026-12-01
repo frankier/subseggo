@@ -442,6 +442,93 @@ class BuildOutputRangesTests(unittest.TestCase):
         self.assertEqual(out[1]["ranges"], [(100.0, 200.0)])
 
 
+class TreeSchemaTests(unittest.TestCase):
+    """The richer hierarchy: segments > sections > subsections, with break/off-air
+    removable at any level and exercises subdivided into start/break/review."""
+
+    RAW = {"segments": [
+        {"kind": "episode", "title": "One", "start": 0.0, "end": 100.0,
+         "sections": [
+             {"kind": "content", "title": "c", "start": 0.0, "end": 40.0,
+              "sections": [{"kind": "content", "title": "c1", "start": 0.0, "end": 20.0},
+                           {"kind": "break", "title": "micro", "start": 20.0, "end": 30.0},
+                           {"kind": "content", "title": "c2", "start": 30.0, "end": 40.0}]},
+             {"kind": "exercise", "title": "ex", "start": 40.0, "end": 80.0,
+              "sections": [{"kind": "exercise-start", "title": "s", "start": 40.0, "end": 50.0},
+                           {"kind": "exercise-break", "title": "b", "start": 50.0, "end": 65.0},
+                           {"kind": "exercise-review", "title": "r", "start": 65.0, "end": 80.0}]},
+             {"kind": "break", "title": "b", "start": 80.0, "end": 100.0}]},
+        {"kind": "off-air", "title": "off", "start": 100.0, "end": 150.0},
+        {"kind": "break", "title": "between episodes", "start": 150.0, "end": 160.0},
+        {"kind": "episode", "title": "Two", "start": 160.0, "end": 200.0,
+         "sections": [{"kind": "content", "title": "c", "start": 160.0, "end": 200.0}]},
+    ]}
+
+    def test_validate_keeps_tree_and_clamps(self):
+        data = pipeline.validate_segments(self.RAW, duration=200.0)
+        segs = data["segments"]
+        self.assertEqual([s["kind"] for s in segs],
+                         ["episode", "off-air", "break", "episode"])
+        ex = segs[0]["sections"][1]
+        self.assertEqual([c["kind"] for c in ex["sections"]],
+                         ["exercise-start", "exercise-break", "exercise-review"])
+        # clamping: everything stays inside [0, duration]
+        for seg in segs:
+            self.assertGreaterEqual(seg["start"], 0.0)
+            self.assertLessEqual(seg["end"], 200.0)
+
+    def test_validate_drops_deeper_than_three_levels(self):
+        raw = {"segments": [{"kind": "episode", "title": "e", "start": 0, "end": 100,
+                             "sections": [{"kind": "content", "title": "c", "start": 0, "end": 100,
+                                           "sections": [{"kind": "content", "title": "s", "start": 0,
+                                                         "end": 100,
+                                                         "sections": [{"kind": "content", "title": "too deep",
+                                                                       "start": 0, "end": 100}]}]}]}]}
+        data = pipeline.validate_segments(raw, duration=100.0)
+        sub = data["segments"][0]["sections"][0]["sections"][0]
+        self.assertNotIn("sections", sub)  # depth-2 node is a leaf
+
+    def test_removed_at_any_level_and_top_level_breaks_make_no_output(self):
+        data = pipeline.validate_segments(self.RAW, duration=200.0)
+        out = pipeline.build_output_ranges(data, combined=False)
+        # only the two episodes produce outputs; off-air and the top-level break do not
+        self.assertEqual([o["output"] for o in out], ["01-one.mp4", "02-two.mp4"])
+        # section-level break removed, subsection-level break removed,
+        # exercise sub-parts (incl. exercise-break) all kept
+        self.assertEqual(out[0]["ranges"],
+                         [(0.0, 20.0), (30.0, 40.0), (40.0, 50.0), (50.0, 65.0), (65.0, 80.0)])
+        self.assertEqual(out[1]["ranges"], [(160.0, 200.0)])
+
+    def test_combined_excludes_offair_and_top_level_break(self):
+        data = pipeline.validate_segments(self.RAW, duration=200.0)
+        out = pipeline.build_output_ranges(data, combined=True)
+        self.assertEqual(out[-1]["output"], "full-nobreaks.mp4")
+        # adjacent kept ranges merged; the 80-100 break, 100-150 off-air and
+        # 150-160 top-level break are all gone
+        self.assertEqual(out[-1]["ranges"], [(0.0, 20.0), (30.0, 80.0), (160.0, 200.0)])
+
+    def test_chapters_render_the_whole_tree_with_removed_markers(self):
+        data = pipeline.validate_segments(self.RAW, duration=200.0)
+        outdir = Path(tempfile.mkdtemp())
+        pipeline.write_chapters(data, outdir, day_title="Day 1")
+        text = (outdir / "chapters.txt").read_text()
+        self.assertIn("# Day 1", text)
+        self.assertIn("segment 2 (off-air): off [00:01:40-00:02:30] (REMOVED)", text)
+        self.assertIn("segment 3 (break): between episodes [00:02:30-00:02:40] (REMOVED)", text)
+        self.assertIn("  - break: micro [00:00:20-00:00:30] (REMOVED)", text)
+        self.assertIn("    - exercise-break: b [00:00:50-00:01:05]", text)
+        # exercise-break is NOT marked removed
+        self.assertNotIn("exercise-break: b [00:00:50-00:01:05] (REMOVED)", text)
+
+    def test_tree_stats_counts_recursively(self):
+        data = pipeline.validate_segments(self.RAW, duration=200.0)
+        n, removed = pipeline._tree_stats(
+            [c for s in data["segments"] for c in s.get("sections", [])])
+        # One: 3 sections + 3 + 3 subsections; Two: 1 section; off-air/break: none
+        self.assertEqual(n, 3 + 3 + 3 + 1)
+        self.assertEqual(removed, 2)  # micro-break + section break of episode One
+
+
 def make_session_jsonl() -> str:
     """A small synthetic pi session (JSONL) with a tool call and two assistant
     messages carrying usage+cost."""

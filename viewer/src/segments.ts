@@ -1,10 +1,27 @@
-import type { DayConfig, Segment } from './types';
+import type { DayConfig, Section, Segment } from './types';
 import { activeIndex, el, fmtDurationMin, stepTime } from './util';
 
 export interface DayData {
   day: DayConfig;
   segments: Segment[] | null; // null when the day's segments.json failed to load
   error?: string;
+}
+
+// The leaf nodes of the segments tree (nodes without subsections) — what the seek
+// bar draws as blocks, so nested sections don't overlap their children.
+export function leafSections(segments: Segment[]): Section[] {
+  const out: Section[] = [];
+  const walk = (nodes: Section[]): void => {
+    for (const n of nodes) {
+      if (n.sections && n.sections.length > 0) walk(n.sections);
+      else out.push(n);
+    }
+  };
+  for (const s of segments) {
+    if (s.sections && s.sections.length > 0) walk(s.sections);
+    else out.push(s as unknown as Section); // a segment without sections is itself a leaf
+  }
+  return out.sort((a, b) => a.start - b.start);
 }
 
 interface FoldNode {
@@ -15,13 +32,14 @@ interface FoldNode {
   onPath: boolean;
 }
 
-// Segments panel: the config-driven hierarchy day > segment > section.
-// Day and segment nodes are foldable; whenever the playback position moves to
-// a different segment everything is refolded so only the path to the current
-// segment (its day + the segment itself) stays expanded, and the fold buttons
-// on that path are disabled so it cannot be folded. Clicking a day loads that
-// day's video; clicking a segment/section seeks (switching day first when the
-// row belongs to another day). Rows show durations in minutes, not times.
+// Segments panel: the config-driven hierarchy day > segment > section > subsection.
+// Day and segment nodes are foldable; a section with subsections is foldable too.
+// Whenever the playback position moves to a different segment everything is
+// refolded so only the path to the current segment (its day + the segment itself)
+// stays expanded, and the fold buttons on that path are disabled so it cannot be
+// folded. Clicking a day loads that day's video; clicking a segment/section seeks
+// (switching day first when the row belongs to another day). Rows show durations
+// in minutes, not times.
 export class SegmentsView {
   private treeEl: HTMLElement;
   private prevBtn: HTMLButtonElement;
@@ -79,14 +97,7 @@ export class SegmentsView {
         node.children.append(segNode.root);
         this.segNodes.push({ node: segNode, dayIdx, segment });
 
-        for (const section of segment.sections ?? []) {
-          const row = el('div', 'node-head section');
-          row.append(el('span', `badge k-${section.kind}`, section.kind));
-          row.append(el('span', 'seg-title', section.title));
-          row.append(el('span', 'dur', fmtDurationMin(section.end - section.start)));
-          row.addEventListener('click', () => this.activate(dayIdx, section.start));
-          segNode.children.append(row);
-        }
+        this.appendNodes(segNode.children, segment.sections ?? [], dayIdx);
       }
     });
 
@@ -100,6 +111,36 @@ export class SegmentsView {
       const t = stepTime(segs, this.lastTime, 1);
       if (t !== null) this.onSeek(t);
     });
+  }
+
+  // Append a list of section nodes recursively: a node with subsections becomes a
+  // foldable node, a leaf a plain clickable row.
+  private appendNodes(container: HTMLDivElement, nodes: Section[], dayIdx: number): void {
+    for (const section of nodes) {
+      const kids = section.sections ?? [];
+      if (kids.length > 0) {
+        const node = this.makeFoldNode('section');
+        const head = el('div', 'node-head section');
+        head.append(node.chevron);
+        head.append(el('span', `badge k-${section.kind}`, section.kind));
+        head.append(el('span', 'seg-title', section.title));
+        head.append(el('span', 'dur', fmtDurationMin(section.end - section.start)));
+        head.addEventListener('click', (ev) => {
+          if (ev.target === node.chevron) return;
+          this.activate(dayIdx, section.start);
+        });
+        node.root.append(head, node.children);
+        container.append(node.root);
+        this.appendNodes(node.children, kids, dayIdx);
+      } else {
+        const row = el('div', 'node-head section');
+        row.append(el('span', `badge k-${section.kind}`, section.kind));
+        row.append(el('span', 'seg-title', section.title));
+        row.append(el('span', 'dur', fmtDurationMin(section.end - section.start)));
+        row.addEventListener('click', () => this.activate(dayIdx, section.start));
+        container.append(row);
+      }
+    }
   }
 
   private makeFoldNode(kind: string): FoldNode {

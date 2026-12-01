@@ -31,8 +31,9 @@ YouTube → subtitles → hierarchical segmentation → cut videos with aligned 
    user's `~/.pi/agent` (settings, extensions, custom models, auth) is never read —
    same as inside the Docker image, where no `~/.pi/agent` exists; the API key comes
    from the selected provider's environment variable. The command asks the model to
-   segment hierarchically into **segments (icebreaker/episode) → sections
-   (content/exercise/break)** → intermediate format `segments.json`. Days are never
+   segment hierarchically into **segments (icebreaker/episode/off-air/break) →
+   sections (content/exercise/break) → subsections** → intermediate format
+   `segments.json`. Days are never
    guessed: with `--config` each video is one day named by its `[[days]]` entry;
    a single-video run gets no day level at all. The pi run **persists its transcript**:
    `pi-session.jsonl` (pi's native JSONL session — inside the bwrap sandbox it is
@@ -48,7 +49,8 @@ YouTube → subtitles → hierarchical segmentation → cut videos with aligned 
    the beginning of a segment (a mid-GOP start would make the stream-copied cut
    begin at the *next* keyframe, dropping the segment start), and **forwards** to
    the next keyframe at the end of one so the tail is not cut off mid-GOP.
-4. **edit** – cuts each output's non-`break` section ranges straight out of
+4. **edit** – cuts each output's kept ranges (everything except `break`/`off-air`
+   nodes, at any level of the tree) straight out of
    `raw.mp4` with `-c copy`, rebases `raw.srt` onto the resulting timeline, and then
    muxes/burns the subtitle (`subs-` prefix when embedded). The cutting is done here
    rather than by a tool, because every detail of the timeline has to be controlled:
@@ -107,9 +109,10 @@ landed and cancels the residual.
 ## Outputs (in `work/<video_id>/out/`)
 
 - `original-with-subs.mp4` – the original mp4 with subtitles applied
-- `<NN>-<segment>.mp4` – one file per segment (icebreaker/episode),
-  **break sections removed**, subtitles applied (`subs-` prefix when embedded)
-- `full-nobreaks.mp4` – the whole video with all breaks removed (disable with `--no-combined`)
+- `<NN>-<segment>.mp4` – one file per kept segment (icebreaker/episode),
+  **`break`/`off-air` parts removed**, subtitles applied (`subs-` prefix when embedded)
+- `full-nobreaks.mp4` – the whole video with all `break`/`off-air` parts removed
+  (disable with `--no-combined`)
 - `chapters.txt`, `sync-report.txt` (structural: does each output's video timeline
   match the timeline its `.srt` was rebased onto, plus the measured alignment),
   `align-report.txt` (per output, the lag measured at every sample point), plus
@@ -326,14 +329,17 @@ tarball; pi needs ≥ 22.19, yt-dlp uses it as JS runtime) + `uv` + `pi`
 
 ```json
 {
-  "days": [
+  "segments": [
     {
-      "title": "Day 1", "start": 0, "end": 12345,
-      "segments": [
+      "kind": "icebreaker | episode | off-air | break",
+      "title": "...", "start": 0, "end": 5400,
+      "sections": [
         {
-          "kind": "icebreaker | episode", "title": "...", "start": 0, "end": 5400,
+          "kind": "content | exercise | break",
+          "title": "...", "start": 0, "end": 1800,
           "sections": [
-            {"kind": "content | exercise | break", "title": "...", "start": 0, "end": 1800}
+            {"kind": "content | break | exercise-start | exercise-break | exercise-review",
+             "title": "...", "start": 0, "end": 600}
           ]
         }
       ]
@@ -342,8 +348,23 @@ tarball; pi needs ≥ 22.19, yt-dlp uses it as JS runtime) + `uv` + `pi`
 }
 ```
 
-All times are seconds in the original video; sections partition their segment.
-`build_output_ranges()` turns this into one output per segment, each being the
-list of that segment's non-`break` section ranges, and `render_ranges()` cuts them
-out of `raw.mp4` and rebases `raw.srt` onto the result; `--no-combined` drops the
-extra output that concatenates the episodes.
+(The legacy `{"days": [{... "segments": [...]}]}` wrapper is still accepted and
+flattened.) All times are seconds in the original video; children partition their
+parent. The tree is up to three levels deep — **segments → sections → subsections**:
+
+- Top-level segments are `icebreaker` / `episode`, plus `off-air` (a long silent
+  stretch with a title card at its beginning and end) and `break` — a break
+  *between* episodes is its own top-level segment, not nested inside an episode.
+- Sections are `content` / `exercise` / `break`; a `break` may appear at any level,
+  wherever the break actually is.
+- Subsections subdivide a section one layer further: an `exercise` into
+  `exercise-start` (instructions) / `exercise-break` (participants working) /
+  `exercise-review` (reviewing the results), any other section into
+  `content` / `break`. A section without subsections is a leaf.
+
+Any node of kind `break` or `off-air`, at any level, is **removed** from the edited
+outputs (`exercise-break` is not — it belongs to the exercise and stays).
+`build_output_ranges()` turns this into one output per kept top-level segment (the
+list of its kept leaf ranges; a top-level `break`/`off-air` produces no output),
+and `render_ranges()` cuts them out of `raw.mp4` and rebases `raw.srt` onto the
+result; `--no-combined` drops the extra output that concatenates everything kept.
