@@ -27,8 +27,24 @@ Layout produced in OUTDIR:
 Each day's workdir is resolved exactly like pipeline.py does in --config mode:
 `workdir=` if the [[days]] entry has one, else `<workdir_root>/<slug(title)>`
 (title defaulting to "Day N"). The day's YouTube videoId comes from its `url=`
-(or --video-id slug=ID=... for `path=` days, whose raw.info.json id is not a
-YouTube id). Serve OUTDIR over http from any static host, e.g.
+(or --video-id slug=ID=...). The viewer plays the YouTube video and seeks to the
+timestamps in segments.json/transcript.json, so those timestamps must be in the
+YouTube video's timeline:
+
+  - day with url= only: raw.mp4 IS the YouTube download, so the plain
+    segments.json/transcript.json are used as-is.
+  - day with BOTH path= and url=: the pipeline processed the raw and its stage-6
+    realign check wrote segments-yt.json/transcript-yt.json (raw times + the
+    constant correction onto the YouTube timeline). Those are exported here as
+    segments.json/transcript.json. If they are missing -- the realign check
+    failed (raw and YouTube video differ by more than the threshold) or the day
+    was run with --skip-realign -- this script errors and tells you the
+    recommended `yt_offset` to put into the [[days]] entry; the YouTube export
+    (publish_youtube.py) is unaffected and still works.
+  - day with path= only (raw, no YouTube video): the viewer has nothing to embed,
+    so only the YouTube export is supported for such days; this script errors.
+
+Serve OUTDIR over http from any static host, e.g.
 `python3 -m http.server -d OUTDIR 8080`; open `?day=<index|title>` to preselect.
 
 Options: --workdir-root (override the config's workdir_root), --viewer-dir,
@@ -81,7 +97,8 @@ def resolve_days(config_path: Path, workdir_root_override: str | None) -> tuple[
 
 def video_id_for(day: dict, overrides: dict[str, str]) -> tuple[str, str | None]:
     """(videoId, warning): --video-id wins (keyed by day slug or title), then the
-    day's YouTube url, then raw.info.json's id (only a real id for url downloads)."""
+    day's YouTube url, then raw.info.json's id (only a real id for url downloads).
+    Days with path= only never reach this (the viewer does not support them)."""
     for key in (day["slug"], day["title"]):
         if key in overrides:
             return overrides[key], None
@@ -139,7 +156,8 @@ def parse_args() -> argparse.Namespace:
                     help="allow OUTDIR to exist and be non-empty (it is wiped)")
     ap.add_argument("--title", default=None, help="page <title> for the packaged index.html")
     ap.add_argument("--video-id", action="append", default=[], metavar="SLUG_OR_TITLE=VIDEO_ID",
-                    help="YouTube video id for a day (repeatable); needed for path= days")
+                    help="override the YouTube video id for a day (repeatable); by default "
+                         "it comes from the day's url=")
     return ap.parse_args()
 
 
@@ -191,9 +209,50 @@ def main() -> None:
     for day in days:
         wd = day["workdir"]
         warnings: list[str] = []
-        for req in ("segments.json", "transcript.json"):
-            if not (wd / req).is_file():
-                sys.exit(f"ERROR: day {day['index']} ({day['title']!r}): {wd / req} is missing -- "
+        if day["path"] and not day["url"]:
+            sys.exit(f"ERROR: day {day['index']} ({day['title']!r}) is raws-only "
+                     f"(path= without url=): the viewer embeds the YouTube video, so "
+                     f"only the YouTube export (publish_youtube.py) is supported for "
+                     f"raws-only days")
+        # The viewer plays the YouTube video and seeks to the timestamps in
+        # segments.json/transcript.json, so those must be in the YouTube video's
+        # timeline. For a day with both path= and url= that is the realigned
+        # segments-yt.json/transcript-yt.json written by the pipeline's stage-6
+        # realign check; for a url=-only day the plain files already are.
+        if day["path"] and day["url"]:
+            seg_src, tr_src = wd / "segments-yt.json", wd / "transcript-yt.json"
+            timeline = "youtube-realigned"
+            if not (seg_src.is_file() and tr_src.is_file()):
+                hint = ""
+                rj = wd / "realign.json"
+                if rj.is_file():
+                    try:
+                        r = json.loads(rj.read_text())
+                        if not r.get("ok"):
+                            hint = (f" The realign check failed ({r.get('reason')}); add "
+                                    f"`yt_offset = {float(r.get('correction') or 0.0):.3f}` "
+                                    f"to this day's [[days]] entry in {config_path} and "
+                                    f"re-run the pipeline to enable the viewer for it")
+                    except (json.JSONDecodeError, TypeError, ValueError):
+                        pass
+                sys.exit(f"ERROR: day {day['index']} ({day['title']!r}) has both path= and "
+                         f"url= but {seg_src.name}/{tr_src.name} are missing in {wd} -- "
+                         f"run the pipeline for this day first{hint}")
+            correction = None
+            rj = wd / "realign.json"
+            if rj.is_file():
+                try:
+                    correction = json.loads(rj.read_text()).get("correction")
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    pass
+            if correction is not None:
+                timeline += f" (constant correction {float(correction):+.3f}s)"
+        else:
+            seg_src, tr_src = wd / "segments.json", wd / "transcript.json"
+            timeline = "youtube (raw.mp4 is the download)"
+        for req in (seg_src, tr_src):
+            if not req.is_file():
+                sys.exit(f"ERROR: day {day['index']} ({day['title']!r}): {req} is missing -- "
                          f"run the pipeline for this day first (workdir={wd})")
         video_id, warn = video_id_for(day, overrides)
         if warn:
@@ -203,8 +262,8 @@ def main() -> None:
         day_dir = outdir / "days" / day["slug"]
         day_dir.mkdir(parents=True, exist_ok=True)
         copied = []
-        for name in ("segments.json", "transcript.json"):
-            shutil.copyfile(wd / name, day_dir / name)
+        for src, name in ((seg_src, "segments.json"), (tr_src, "transcript.json")):
+            shutil.copyfile(src, day_dir / name)
             copied.append(f"days/{day['slug']}/{name}")
         out_dir = wd / "out"
         for name in ("chapters.txt", "sync-report.txt", "align-report.txt"):
@@ -222,10 +281,11 @@ def main() -> None:
                             "dir": f"days/{day['slug']}"})
         manifest_days.append({"title": day["title"], "slug": day["slug"],
                               "videoId": video_id, "workdir": str(wd),
+                              "timeline": timeline,
                               "dir": f"days/{day['slug']}", "files": copied,
                               "warnings": warnings})
         log(f"day {day['index']}: {day['title']!r} -> days/{day['slug']}/ "
-            f"(videoId={video_id}, {len(copied)} file(s))")
+            f"(videoId={video_id}, timeline: {timeline}, {len(copied)} file(s))")
 
     (outdir / "config.json").write_text(json.dumps({"days": viewer_days}, indent=2) + "\n")
     usage_csv = workdir_root / pipeline.USAGE_CSV_NAME

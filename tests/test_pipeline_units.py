@@ -1314,5 +1314,228 @@ class SkipStageTests(unittest.TestCase):
             self.assertIn("segments.json", str(ctx.exception))
 
 
+class ConfigSourceTests(unittest.TestCase):
+    """[[days]] entries may have url=, path=, or both (path is then the source)."""
+
+    def _load(self, text):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "event.toml"
+            p.write_text(text)
+            return pipeline.load_config(p)
+
+    def test_url_and_path_together_allowed(self):
+        _event, days = self._load(
+            '[[days]]\npath="a.mkv"\nurl="https://youtu.be/aaaaaaaaaaa"\ntitle="D1"\n')
+        self.assertEqual(days[0]["url"], "https://youtu.be/aaaaaaaaaaa")
+        self.assertEqual(days[0]["path"], Path("a.mkv"))
+
+    def test_neither_url_nor_path_is_an_error(self):
+        with self.assertRaises(SystemExit):
+            self._load('[[days]]\ntitle="D1"\n')
+
+    def test_path_that_looks_like_a_url_is_an_error(self):
+        with self.assertRaises(SystemExit):
+            self._load('[[days]]\npath="aaaaaaaaaaa"\n')
+
+    def test_yt_offset_resolution(self):
+        event, days = self._load(
+            'yt_offset = 0.05\n'
+            '[[days]]\nurl="https://youtu.be/aaaaaaaaaaa"\nyt_offset = 0.25\n'
+            '[[days]]\npath="b.mkv"\n')
+        cli = pipeline.parse_args([])
+        self.assertEqual(pipeline.resolve_options(cli, event, days[0]["overrides"])["yt_offset"], 0.25)
+        self.assertEqual(pipeline.resolve_options(cli, event, days[1]["overrides"])["yt_offset"], 0.05)
+        self.assertIsNone(pipeline.resolve_options(cli, {})["yt_offset"])
+        self.assertEqual(pipeline.resolve_options(pipeline.parse_args(["--yt-offset", "0.5"]), {})["yt_offset"], 0.5)
+        with self.assertRaises(SystemExit):
+            pipeline.resolve_options(cli, {"yt_offset": "abc"})
+
+
+class RealignDecideTests(unittest.TestCase):
+    def test_constant_within_threshold_passes(self):
+        rows = [{"t": 1, "audio": 0.04, "video": 0.0},
+                {"t": 2, "audio": 0.03, "video": None},
+                {"t": 3, "audio": 0.04, "video": 0.0}]
+        c, ok, _ = pipeline.decide_realign(rows, 0.1)
+        self.assertTrue(ok)
+        self.assertAlmostEqual(c, 0.03)  # median of [0.04, 0.0, 0.03, 0.04, 0.0]
+
+    def test_offset_over_threshold_fails_but_returns_recommendation(self):
+        c, ok, _ = pipeline.decide_realign([{"t": 1, "audio": 0.5}, {"t": 2, "audio": 0.52}], 0.1)
+        self.assertFalse(ok)
+        self.assertAlmostEqual(c, 0.51)
+
+    def test_warp_fails(self):
+        rows = [{"t": 1, "audio": 0.0}, {"t": 2, "audio": 0.05}, {"t": 3, "audio": 0.5}]
+        c, ok, reason = pipeline.decide_realign(rows, 0.1)
+        self.assertFalse(ok)
+        self.assertAlmostEqual(c, 0.05)
+        self.assertIn("not constant", reason)
+
+    def test_too_few_samples_fails_without_guessing(self):
+        c, ok, reason = pipeline.decide_realign([{"t": 1, "audio": 0.01}], 0.1)
+        self.assertFalse(ok)
+        self.assertIsNone(c)
+        self.assertIn("fewer than 2", reason)
+
+
+class RealignShiftTests(unittest.TestCase):
+    def test_apply_constant_offset_tree_and_legacy_shape(self):
+        data = {"segments": [{"kind": "episode", "start": 10.0, "end": 20.0,
+                              "sections": [{"kind": "content", "start": 10.0, "end": 15.0}]}]}
+        out = pipeline.apply_constant_offset(data, 0.5)
+        self.assertEqual(out["segments"][0]["start"], 10.5)
+        self.assertEqual(out["segments"][0]["end"], 20.5)
+        self.assertEqual(out["segments"][0]["sections"][0]["end"], 15.5)
+        legacy = {"days": [{"segments": [{"start": 1.0, "end": 2.0}]}]}
+        out = pipeline.apply_constant_offset(legacy, -0.5)
+        self.assertEqual(out["days"][0]["segments"][0]["start"], 0.5)
+
+    def test_shift_clamps_at_zero(self):
+        out = pipeline.apply_constant_offset({"segments": [{"start": 0.2, "end": 1.0}]}, -0.5)
+        self.assertEqual(out["segments"][0]["start"], 0.0)
+        self.assertEqual(out["segments"][0]["end"], 0.5)
+
+    def test_shift_transcript_cues_keeps_other_keys(self):
+        tr = {"segments": [{"start": 1.0, "end": 2.0, "text": "x"}], "model": "m"}
+        out = pipeline.shift_transcript_cues(tr, 0.04)
+        self.assertAlmostEqual(out["segments"][0]["start"], 1.04)
+        self.assertAlmostEqual(out["segments"][0]["end"], 2.04)
+        self.assertEqual(out["model"], "m")
+
+
+class StepRealignTests(unittest.TestCase):
+    def _workdir(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        wd = Path(tmp.name)
+        (wd / "raw.mp4").write_bytes(b"\x00" * (2 << 20) + b"raw")
+        (wd / "segments.json").write_text(json.dumps(
+            {"segments": [{"kind": "episode", "start": 1.0, "end": 9.0}]}))
+        (wd / "transcript.json").write_text(json.dumps(
+            {"segments": [{"start": 1.0, "end": 2.0, "text": "hi"}], "model": "m"}))
+        return wd
+
+    def _opt(self, **kw):
+        opt = pipeline.resolve_options(pipeline.parse_args([]), {})
+        opt.update(kw)
+        return opt
+
+    def test_measured_pass_writes_yt_copies_and_no_failure(self):
+        wd = self._workdir()
+        rows = [{"t": 10.0, "audio": 0.04, "video": 0.0}, {"t": 20.0, "audio": 0.04}]
+        with mock.patch.object(pipeline, "step_download") as dl, \
+                mock.patch.object(pipeline, "measure_source_offset", return_value=rows):
+            failures = []
+            pipeline.step_realign(wd, "https://youtu.be/aaaaaaaaaaa",
+                                 self._opt(), "Day 1", failures)
+        dl.assert_called_once()  # yt.mp4 was missing -> downloaded with stem="yt"
+        self.assertEqual(failures, [])
+        seg = json.loads((wd / "segments-yt.json").read_text())
+        self.assertAlmostEqual(seg["segments"][0]["start"], 1.04)
+        tr = json.loads((wd / "transcript-yt.json").read_text())
+        self.assertAlmostEqual(tr["segments"][0]["end"], 2.04)
+        rj = json.loads((wd / "realign.json").read_text())
+        self.assertTrue(rj["ok"])
+        self.assertAlmostEqual(rj["correction"], 0.04)
+        # the raw-timeline files are untouched
+        self.assertEqual(json.loads((wd / "segments.json").read_text())["segments"][0]["start"], 1.0)
+
+    def test_failed_check_records_failure_and_writes_no_yt_copies(self):
+        wd = self._workdir()
+        rows = [{"t": 10.0, "audio": 2.0, "video": 2.0}, {"t": 20.0, "audio": 2.1}]
+        with mock.patch.object(pipeline, "step_download"), \
+                mock.patch.object(pipeline, "measure_source_offset", return_value=rows):
+            failures = []
+            pipeline.step_realign(wd, "https://youtu.be/aaaaaaaaaaa",
+                                 self._opt(), "Day 1", failures)
+        self.assertEqual(len(failures), 1)
+        self.assertAlmostEqual(failures[0]["correction"], 2.0)  # median of [2.0, 2.0, 2.1]
+        self.assertFalse((wd / "segments-yt.json").exists())
+        self.assertFalse((wd / "transcript-yt.json").exists())
+        self.assertFalse(json.loads((wd / "realign.json").read_text())["ok"])
+        self.assertIn("FAILED", (wd / "realign-report.txt").read_text())
+
+    def test_manual_offset_skips_measurement_and_enables_viewer(self):
+        wd = self._workdir()
+        with mock.patch.object(pipeline, "step_download") as dl, \
+                mock.patch.object(pipeline, "measure_source_offset") as m:
+            failures = []
+            pipeline.step_realign(wd, "https://youtu.be/aaaaaaaaaaa",
+                                 self._opt(yt_offset=0.042), "Day 1", failures)
+        dl.assert_not_called()
+        m.assert_not_called()
+        self.assertEqual(failures, [])
+        seg = json.loads((wd / "segments-yt.json").read_text())
+        self.assertAlmostEqual(seg["segments"][0]["start"], 1.042)
+        rj = json.loads((wd / "realign.json").read_text())
+        self.assertTrue(rj["ok"] and rj["manual"])
+
+    def test_cache_roundtrip_params_and_fingerprint(self):
+        wd = self._workdir()
+        (wd / "yt.mp4").write_bytes(b"\x00" * (2 << 20) + b"yt")
+        params = {"samples": 24, "search": 30.0, "threshold": 0.1}
+        payload = {"rows": [{"t": 1, "audio": 0.04}], "correction": 0.04,
+                   "ok": True, "reason": "ok", "manual": False}
+        cache = wd / "realign.json"
+        pipeline.write_realign_cache(cache, wd / "raw.mp4", wd / "yt.mp4", params, payload)
+        got = pipeline.load_realign_cache(cache, wd / "raw.mp4", wd / "yt.mp4", params)
+        self.assertEqual(got["correction"], 0.04)
+        self.assertIsNone(pipeline.load_realign_cache(
+            cache, wd / "raw.mp4", wd / "yt.mp4", {**params, "samples": 8}))
+        (wd / "yt.mp4").write_bytes(b"\x00" * (2 << 20) + b"changed")
+        self.assertIsNone(pipeline.load_realign_cache(cache, wd / "raw.mp4", wd / "yt.mp4", params))
+
+
+class RealignWiringTests(unittest.TestCase):
+    def _run(self, source, *flags):
+        with tempfile.TemporaryDirectory() as tmp:
+            opt = pipeline.resolve_options(pipeline.parse_args(list(flags)), {})
+            opt["workdir_root"] = tmp
+            source = {**source, "workdir": str(Path(tmp) / "w")}
+            with mock.patch.object(pipeline, "ensure_keyframe_cache"), \
+                    mock.patch.object(pipeline, "step_download_local"), \
+                    mock.patch.object(pipeline, "step_download"), \
+                    mock.patch.object(pipeline, "step_transcribe"), \
+                    mock.patch.object(pipeline, "step_segment", return_value={"segments": []}), \
+                    mock.patch.object(pipeline, "step_edit"), \
+                    mock.patch.object(pipeline, "step_realign") as realign:
+                pipeline.run_pipeline(opt, source, day_title=None)
+            return realign
+
+    def test_url_and_path_triggers_realign(self):
+        r = self._run({"url": "https://youtu.be/aaaaaaaaaaa", "path": Path("/x/raw.mkv")})
+        r.assert_called_once()
+
+    def test_url_only_does_not_trigger_realign(self):
+        r = self._run({"url": "https://youtu.be/aaaaaaaaaaa"})
+        r.assert_not_called()
+
+    def test_path_only_does_not_trigger_realign(self):
+        r = self._run({"path": Path("/x/raw.mkv")})
+        r.assert_not_called()
+
+    def test_skip_realign_flag(self):
+        r = self._run({"url": "https://youtu.be/aaaaaaaaaaa", "path": Path("/x/raw.mkv")},
+                      "--skip-realign")
+        r.assert_not_called()
+
+    def test_main_errors_at_the_end_when_a_realign_check_failed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "e.toml"
+            cfg.write_text('[[days]]\npath="a.mkv"\nurl="https://youtu.be/aaaaaaaaaaa"\n')
+
+            def fake_run(opt, source, day_title, accts=None, realign_failures=None):
+                realign_failures.append({"day": day_title, "workdir": "w",
+                                         "correction": 2.0, "reason": "too big"})
+
+            with mock.patch.object(sys, "argv", ["pipeline.py", "--config", str(cfg)]), \
+                    mock.patch.object(pipeline, "run_pipeline", side_effect=fake_run), \
+                    mock.patch.object(pipeline, "report_api_usage"):
+                with self.assertRaises(SystemExit) as ctx:
+                    pipeline.main()
+            self.assertIn("viewer export is disabled", str(ctx.exception))
+
+
 if __name__ == "__main__":
     unittest.main()
