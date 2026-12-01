@@ -395,10 +395,11 @@ YouTube video) cannot be embedded — only the YouTube export supports it, and
 this script errors on such days. `--video-id <slug>=VIDEO_ID` overrides the
 day's video id.
 
-**YouTube** — `publish_youtube.py` uploads each day's kept segment videos
-(`out/<NN>-<slug>.mp4`, or the `subs-` variant when subtitles were embedded;
-`--no-subs` picks the plain cut) into a playlist via the YouTube Data API, and
-gives every video a chapter-formatted description:
+**YouTube** — `publish_youtube.py` uploads each day's kept segment videos (the
+plain cut `out/<NN>-<slug>.mp4` — YouTube does not surface embedded mov_text
+subtitles, so the rebased sidecar `out/<NN>-<slug>.srt` is attached to each
+uploaded video as a caption track via the captions API) into a playlist via the
+YouTube Data API, and gives every video a chapter-formatted description:
 
 ```sh
 uv run --script publish_youtube.py event.toml --playlist-title "PySciComp 2025" \
