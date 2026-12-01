@@ -85,6 +85,27 @@ edit stages are all cached/skipped automatically):
                    transcript leave, and the measurements go to out/align-report.txt
                    (--no-align-check disables the pass, --no-align-repair measures
                    without rewriting the .srt).
+  6. realign     : only for days that have BOTH a local raw (path=) and a YouTube
+                   url=: the url is downloaded as yt.mp4 and CHECKED against raw.mp4
+                   -- at --realign-samples points (24 by default) the loudness
+                   envelope is cross-correlated and a frame burst matched over
+                   +/-realign-search-seconds (30 by default), giving the constant
+                   offset c with yt_time = raw_time + c. The raw and its YouTube
+                   upload are supposed to be the same recording, so the check is
+                   strict: if |c| > --realign-threshold-seconds (0.1 by default),
+                   or the offset is not constant (warp), the run carries on but
+                   ERRORS AT THE END and the viewer export stays disabled for that
+                   day; the recommended constant is printed (and written to
+                   workdir/realign-report.txt / realign.json) so a human can put
+                   `yt_offset = <c>` into the [[days]] entry to vouch for the pair
+                   and re-enable the viewer. When the check passes (or yt_offset is
+                   set manually), the constant is applied to segments.json and
+                   transcript.json and written as segments-yt.json /
+                   transcript-yt.json -- used ONLY by the viewer export, which
+                   plays the YouTube video; every other output stays on the raw
+                   timeline. Days with only url= need no realign (raw.mp4 IS the
+                   download); days with only path= support only the YouTube
+                   export, not the viewer.
 
 Transcripts & API accounting:
   - the pi oneshot of stage 3 runs with --session, so pi's transcript is persisted:
@@ -109,8 +130,11 @@ Usage:
   uv run --script pipeline.py --config event.toml [options]
 
 With --config, the TOML file lists the day videos of an event as [[days]] entries
-(each with url= or path=, plus an optional title= that names the day); each video
-is processed in its own workdir under workdir_root and treated as that one day.
+(each with url=, path=, or both, plus an optional title= that names the day); each
+video is processed in its own workdir under workdir_root and treated as that one
+day. With both, path= is the processing source (raw.mp4) and url= is downloaded
+separately (yt.mp4) for the stage-6 realign check that feeds only the viewer
+export. In single-video mode, --raw-file plays the role of path=.
 See config.example.toml.
 
 Requires on PATH: ffmpeg, ffprobe, pi, imagemagick (compare; lets the segment model
@@ -490,13 +514,17 @@ def video_id_from_url(url: str) -> str:
     return re.sub(r"[^\w-]", "_", url)[:40]
 
 
-def step_download(url: str, workdir: Path, height: int | None) -> dict:
+def step_download(url: str, workdir: Path, height: int | None, stem: str = "raw") -> dict:
+    """Download `url` as workdir/<stem>.mp4 (+ <stem>.info.json). stem="raw" is the
+    processing source; stem="yt" is the YouTube reference of a raw-sourced day
+    (stage 6), kept separate so the raw resume logic is untouched."""
     from yt_dlp import YoutubeDL
 
-    raw_mp4 = workdir / "raw.mp4"
-    if raw_mp4.exists() and (workdir / "raw.info.json").exists():
-        log(f"download: raw.mp4 already exists in {workdir}, skipping")
-        return json.loads((workdir / "raw.info.json").read_text())
+    raw_mp4 = workdir / f"{stem}.mp4"
+    info_json = workdir / f"{stem}.info.json"
+    if raw_mp4.exists() and info_json.exists():
+        log(f"download: {raw_mp4.name} already exists in {workdir}, skipping")
+        return json.loads(info_json.read_text())
 
     if height:
         fmt = f"bv*[height<={height}][ext=mp4]+ba[ext=m4a]/b[height<={height}][ext=mp4]/b[ext=mp4]/b"
@@ -505,7 +533,7 @@ def step_download(url: str, workdir: Path, height: int | None) -> dict:
     ydl = YoutubeDL({
         "format": fmt,
         "merge_output_format": "mp4",
-        "outtmpl": str(workdir / "raw.%(ext)s"),
+        "outtmpl": str(workdir / f"{stem}.%(ext)s"),
         "noplaylist": True,
         "writeinfojson": True,
         "quiet": False,
@@ -514,7 +542,7 @@ def step_download(url: str, workdir: Path, height: int | None) -> dict:
         "js_runtimes": {"node": {}, "deno": {}, "bun": {}},
         "ffmpeg_location": shutil.which("ffmpeg") or None,
     })
-    log(f"download: {url}")
+    log(f"download: {url} -> {raw_mp4.name}")
     info = ydl.extract_info(url, download=True)
     if info.get("_type") == "playlist":
         info = info["entries"][0]
@@ -523,7 +551,7 @@ def step_download(url: str, workdir: Path, height: int | None) -> dict:
         if cand.exists() and cand != raw_mp4:
             shutil.move(str(cand), str(raw_mp4))
     if not raw_mp4.exists():
-        sys.exit("ERROR: download finished but raw.mp4 not found")
+        sys.exit(f"ERROR: download finished but {raw_mp4.name} not found")
     log(f"download: {raw_mp4} ({raw_mp4.stat().st_size/1e6:.1f} MB), "
         f"title={info.get('title')!r}, duration={info.get('duration')}s")
     return info
@@ -2489,6 +2517,257 @@ def align_output(out_mp4: Path, raw_mp4: Path, ranges: list[tuple[float, float]]
     return worst
 
 
+# Stage 6: realign check -- local raw vs its YouTube upload --------------------
+#
+# Only runs for days that have both path= (processing source, raw.mp4) and url=
+# (downloaded as yt.mp4). The two are supposed to be the SAME recording, so this
+# is a check, not a repair: it measures the constant offset c (yt = raw + c) at
+# sample points and passes only when c is within the threshold and constant. The
+# realigned copies it writes (segments-yt.json / transcript-yt.json) are used
+# ONLY by the viewer export; everything else stays on the raw timeline.
+
+REALIGN_CACHE_VERSION = 1
+
+
+def measure_source_offset(raw_mp4: Path, yt_mp4: Path, samples: int, search: float,
+                          tmpdir: Path) -> list[dict]:
+    """Measure, at `samples` points across raw.mp4, where the YouTube download's
+    content sits relative to the raw timeline: row["audio"]/row["video"] = c means
+    yt_time = raw_time + c. Audio: 20 s loudness-envelope window from the raw,
+    cross-correlated against the yt audio over +/-search (10 ms blocks). Video:
+    independently, a 1 s burst of downscaled greyscale frames from the raw located
+    in the yt frames on a 1/fps grid. Untrustworthy measurements (silence, a
+    static slide where every offset ties) are rejected, not guessed."""
+    duration = probe_duration(raw_mp4)
+    results: list[dict] = []
+    usable = [t for t in (duration * (i + 0.5) / samples for i in range(samples))
+              if t > ALIGN_AUDIO_WINDOW / 2 and t < duration - ALIGN_AUDIO_WINDOW / 2]
+    wav = tmpdir / "realign.wav"
+    span = 2 * search + ALIGN_AUDIO_WINDOW
+    for t in usable:
+        row = {"t": t, "audio": None, "video": None, "audio_peak": 0.0, "video_rmse": None}
+        try:
+            here = _envelope(_read_wav_mono(raw_mp4, t - ALIGN_AUDIO_WINDOW / 2,
+                                            ALIGN_AUDIO_WINDOW, wav))
+            there = _envelope(_read_wav_mono(yt_mp4, t - search - ALIGN_AUDIO_WINDOW / 2,
+                                             span, wav))
+            if here and there and len(there) > len(here):
+                k, peak = normalized_correlation(here, there, len(there) - len(here))
+                row["audio_peak"] = peak
+                if peak >= ALIGN_AUDIO_MIN_PEAK:
+                    # `here` starts at raw t - window/2, `there` at yt
+                    # t - search - window/2, so matching block k puts the raw
+                    # content at yt t - search + k*block.
+                    row["audio"] = k * ALIGN_AUDIO_BLOCK - search
+        except (OSError, subprocess.SubprocessError, wave.Error):
+            pass
+        try:
+            span_frames = max(1, int(round(ALIGN_BURST_SECONDS * ALIGN_FRAME_FPS)))
+            target = _read_gray_frames(raw_mp4, t, span_frames / ALIGN_FRAME_FPS,
+                                       ALIGN_FRAME_FPS)
+            candidates = _read_gray_frames(
+                yt_mp4, t - search,
+                (2 * search) + span_frames / ALIGN_FRAME_FPS, ALIGN_FRAME_FPS)
+            if len(target) >= span_frames and len(candidates) >= span_frames:
+                burst = target[:span_frames]
+                scores = [sum(frame_rmse(burst[j], candidates[i + j])
+                              for j in range(span_frames)) / span_frames
+                          for i in range(len(candidates) - span_frames + 1)]
+                order = sorted(range(len(scores)), key=lambda i: scores[i])
+                best = order[0]
+                runner_up = scores[order[1]] if len(order) > 1 else 1e9
+                row["video_rmse"] = scores[best]
+                if scores[best] > ALIGN_VIDEO_MAX_RMSE:
+                    row["video_note"] = "no match"
+                elif scores[best] * 1.5 < runner_up:
+                    row["video"] = (best / ALIGN_FRAME_FPS) - search
+                else:
+                    row["video_note"] = "ambiguous"   # e.g. a static slide
+        except (OSError, subprocess.SubprocessError):
+            pass
+        results.append(row)
+    return results
+
+
+def _median(xs: list[float]) -> float:
+    s = sorted(xs)
+    n = len(s)
+    return s[n // 2] if n % 2 else (s[n // 2 - 1] + s[n // 2]) / 2.0
+
+
+def decide_realign(rows: list[dict], threshold: float) -> tuple[float | None, bool, str]:
+    """(constant correction, ok, reason) from the measured samples. ok only when
+    enough samples matched AND the offset is a single constant within `threshold`
+    -- a non-constant offset (warp) cannot be fixed by one constant, and the raw
+    and the YouTube video are supposed to be the same source anyway."""
+    lags = [r[k] for r in rows for k in ("audio", "video") if r.get(k) is not None]
+    if len(lags) < 2:
+        return None, False, (f"fewer than 2 sample point(s) could be matched between "
+                             f"raw.mp4 and yt.mp4 -- cannot verify they are the same source")
+    correction = _median(lags)
+    spread = max(abs(l - correction) for l in lags)
+    if abs(correction) > threshold:
+        return correction, False, (f"constant offset {correction:+.3f}s exceeds the "
+                                   f"{threshold:.3f}s threshold")
+    if spread > threshold:
+        return correction, False, (f"offset is not constant (spread {spread:.3f}s > "
+                                   f"{threshold:.3f}s): raw and YouTube video are not the "
+                                   f"same timeline")
+    return correction, True, "ok"
+
+
+def shift_node_tree(nodes: list[dict], delta: float) -> None:
+    """Shift every node's start/end by delta in place (clamped at 0), recursing
+    into sections."""
+    for n in nodes:
+        if "start" in n:
+            n["start"] = max(0.0, float(n["start"]) + delta)
+        if "end" in n:
+            n["end"] = max(float(n.get("start", 0.0)), float(n["end"]) + delta)
+        shift_node_tree(n.get("sections") or [], delta)
+
+
+def apply_constant_offset(data: dict, delta: float) -> dict:
+    """A segments.json-shaped dict (current or legacy {"days": ...} shape) with
+    every node's start/end shifted by delta."""
+    out = json.loads(json.dumps(data))
+    if "segments" in out:
+        shift_node_tree(out["segments"], delta)
+    for d in out.get("days", []):
+        shift_node_tree(d.get("segments") or [], delta)
+    return out
+
+
+def shift_transcript_cues(data: dict, delta: float) -> dict:
+    """A transcript.json-shaped dict with every cue's start/end shifted by delta."""
+    out = json.loads(json.dumps(data))
+    for cue in out.get("segments", []):
+        cue["start"] = max(0.0, float(cue.get("start", 0.0)) + delta)
+        cue["end"] = max(cue["start"], float(cue.get("end", cue["start"])) + delta)
+    return out
+
+
+def write_realign_cache(path: Path, raw_mp4: Path, yt_mp4: Path | None, params: dict,
+                        payload: dict) -> None:
+    payload = {"version": REALIGN_CACHE_VERSION, "params": params,
+               "raw_fingerprint": file_fingerprint(raw_mp4),
+               "yt_fingerprint": file_fingerprint(yt_mp4) if yt_mp4 is not None and yt_mp4.exists() else None,
+               **payload}
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(payload))
+    os.replace(tmp, path)
+
+
+def load_realign_cache(path: Path, raw_mp4: Path, yt_mp4: Path, params: dict) -> dict | None:
+    """Cached realign verdict if `path` is a valid cache for these two files and
+    these params, else None (a corrupt/foreign cache is moved aside, not fatal)."""
+    if not path.exists() or not raw_mp4.exists() or not yt_mp4.exists():
+        return None
+    try:
+        payload = json.loads(path.read_text())
+        if payload.get("version") != REALIGN_CACHE_VERSION:
+            raise ValueError("version")
+        if payload.get("raw_fingerprint") != file_fingerprint(raw_mp4):
+            raise ValueError("different raw.mp4")
+        if payload.get("yt_fingerprint") != file_fingerprint(yt_mp4):
+            raise ValueError("different yt.mp4")
+        if payload.get("params") != params:
+            raise ValueError("different realign settings")
+        for key in ("rows", "correction", "ok", "reason"):
+            if key not in payload:
+                raise ValueError(f"missing {key}")
+    except (OSError, ValueError, json.JSONDecodeError) as e:
+        log(f"cache: {path.name} is not a valid realign cache ({e}); re-measuring")
+        bad = path.with_name(f"{path.name}.bad-{int(time.time())}")
+        try:
+            os.replace(path, bad)
+        except OSError:
+            pass
+        return None
+    return payload
+
+
+def step_realign(workdir: Path, url: str, opt: dict, day_title: str | None,
+                 failures: list[dict]) -> None:
+    """Stage 6 for raw-sourced days (path= + url=): check raw.mp4 against the
+    YouTube download (yt.mp4) and, when the check passes or a manual yt_offset is
+    configured, write the viewer-only realigned copies segments-yt.json /
+    transcript-yt.json (raw times + the constant correction). A failed check is
+    recorded in `failures` (main errors at the very end); it never stops the
+    rest of the pipeline."""
+    raw_mp4, yt_mp4 = workdir / "raw.mp4", workdir / "yt.mp4"
+    cache = workdir / "realign.json"
+    report_path = workdir / "realign-report.txt"
+    params = {"samples": opt["realign_samples"], "search": opt["realign_search_seconds"],
+              "threshold": opt["realign_threshold_seconds"]}
+    lines = [f"# realign report {time.strftime('%Y-%m-%dT%H:%M:%S')}",
+             f"# raw={raw_mp4.name}  yt={yt_mp4.name}  url={url}",
+             f"# samples={params['samples']} search=+/-{params['search']:.1f}s "
+             f"threshold={params['threshold']:.3f}s  (c means yt_time = raw_time + c)"]
+    manual = opt.get("yt_offset")
+    if manual is not None:
+        correction, ok = float(manual), True
+        reason = "manual yt_offset from config (human-vouched pair)"
+        rows: list[dict] = []
+        lines.append(f"# manual yt_offset={correction:+.3f}s: measurement skipped, "
+                     f"yt.mp4 not downloaded")
+        log(f"realign: manual yt_offset={correction:+.3f}s from config -- skipping the "
+            f"measurement, viewer enabled for this day")
+        write_realign_cache(cache, raw_mp4, None, params,
+                            {"rows": rows, "correction": correction, "ok": ok,
+                             "reason": reason, "manual": True})
+    else:
+        if not (yt_mp4.exists() and (workdir / "yt.info.json").exists()):
+            step_download(url, workdir, opt["height"] or None, stem="yt")
+        cached = load_realign_cache(cache, raw_mp4, yt_mp4, params)
+        if cached is not None:
+            rows, correction, ok, reason = (cached["rows"], cached["correction"],
+                                            cached["ok"], cached["reason"])
+            log("realign: using the cached measurement (realign.json)")
+        else:
+            log(f"realign: measuring the raw-vs-YouTube offset at {params['samples']} "
+                f"points (+/-{params['search']:.0f}s) ...")
+            rows = measure_source_offset(raw_mp4, yt_mp4, params["samples"],
+                                         params["search"], workdir)
+            correction, ok, reason = decide_realign(rows, params["threshold"])
+            write_realign_cache(cache, raw_mp4, yt_mp4, params,
+                                {"rows": rows, "correction": correction, "ok": ok,
+                                 "reason": reason, "manual": False})
+        for r in rows:
+            a = f"{r['audio'] * 1000:+.0f}ms" if r.get("audio") is not None else \
+                f"  n/a (peak {r.get('audio_peak', 0.0):.2f})"
+            v = f"{r['video'] * 1000:+.0f}ms" if r.get("video") is not None else \
+                f"  n/a ({r.get('video_note', 'unreadable')})"
+            lines.append(f"  t={r['t']:8.2f}s audio {a:>18} video {v:>18}")
+        n_acc = sum(1 for r in rows for k in ("audio", "video") if r.get(k) is not None)
+        lines.append(f"# accepted samples: {n_acc}")
+        lines.append(f"# correction c={correction:+.3f}s  threshold={params['threshold']:.3f}s  "
+                     f"verdict: {'OK' if ok else 'FAILED'} -- {reason}")
+    report_path.write_text("\n".join(lines) + "\n")
+
+    seg_path, tr_path = workdir / "segments.json", workdir / "transcript.json"
+    if ok:
+        if seg_path.is_file() and tr_path.is_file():
+            seg = json.loads(seg_path.read_text())
+            tr = json.loads(tr_path.read_text())
+            write_stage_json(workdir / "segments-yt.json", apply_constant_offset(seg, correction))
+            write_stage_json(workdir / "transcript-yt.json", shift_transcript_cues(tr, correction))
+            log(f"realign: OK, correction {correction:+.3f}s -> segments-yt.json + "
+                f"transcript-yt.json (viewer export only; all other outputs stay on "
+                f"the raw timeline). Report: {report_path.name}")
+        else:
+            log("realign: OK, but segments.json/transcript.json are not in the workdir "
+                "(stages skipped) -- no -yt copies written; the verdict is in "
+                f"{cache.name} / {report_path.name}")
+    else:
+        log(f"realign: CHECK FAILED -- {reason} (see {report_path.name})")
+        log(f"realign: recommended constant correction: {correction:+.3f}s -- add "
+            f"`yt_offset = {correction:.3f}` to this day's [[days]] entry to vouch "
+            f"for the pair and enable the viewer for it")
+        failures.append({"day": day_title or workdir.name, "workdir": str(workdir),
+                         "correction": correction, "reason": reason})
+
+
 def _chapter_lines(nodes: list[dict], lines: list[str], depth: int) -> None:
     pad = "  " * depth
     for node in nodes:
@@ -2711,6 +2990,11 @@ BUILTIN_DEFAULTS = {
     "align_samples": 8,
     "align_search_seconds": 3.0,
     "align_repair": True,
+    "skip_realign": False,
+    "realign_samples": 24,
+    "realign_search_seconds": 30.0,
+    "realign_threshold_seconds": 0.1,
+    "yt_offset": None,
     "mock_transcript": None,
     "mock_segments": None,
 }
@@ -2777,6 +3061,27 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--no-align-repair", dest="align_repair", action="store_false",
                     default=None,
                     help="measure alignment but leave the .srt untouched")
+    ap.add_argument("--raw-file", type=Path, default=None,
+                    help="single-video mode: process this local file as raw.mp4 instead of "
+                         "downloading URL; URL is then still downloaded as yt.mp4 for the "
+                         "stage-6 realign check that feeds the viewer export")
+    ap.add_argument("--skip-realign", action="store_true", default=None,
+                    help="skip the stage-6 raw-vs-YouTube check for raw-sourced days "
+                         "(no segments-yt.json/transcript-yt.json; the viewer export is "
+                         "then not available for them)")
+    ap.add_argument("--realign-samples", type=int, default=None,
+                    help="sample points across the video for the realign check (default: 24)")
+    ap.add_argument("--realign-search-seconds", type=float, default=None,
+                    help="how far either side the realign check searches for a match "
+                         "(default: 30s)")
+    ap.add_argument("--realign-threshold-seconds", type=float, default=None,
+                    help="max |constant offset| between the raw and YouTube timelines for "
+                         "the realign check to pass (default: 0.1s)")
+    ap.add_argument("--yt-offset", type=float, default=None, metavar="SECONDS",
+                    help="manual constant raw->YouTube correction (yt = raw + SECONDS): "
+                         "skips the measurement and enables the viewer export for a "
+                         "raw-sourced day (use the recommended value from realign-report.txt "
+                         "after a failed check)")
     ap.add_argument("--subs", choices=["embed", "burn", "sidecar"], default=None,
                     help="how to apply subtitles to outputs (default: embed as mov_text)")
     ap.add_argument("--reencode", action="store_true", default=None,
@@ -2850,7 +3155,9 @@ def validate_provider_config(providers: dict, path: Path) -> None:
 
 def load_config(path: Path) -> tuple[dict, list[dict]]:
     """Parse the TOML config: top-level keys are global pipeline options, [[days]]
-    entries are the day videos. Returns (global_options, day_entries)."""
+    entries are the day videos (url=, path=, or both -- with both, path= is the
+    processing source and url= is the YouTube reference for the realign check).
+    Returns (global_options, day_entries)."""
     import tomllib
     try:
         raw = tomllib.loads(path.read_text())
@@ -2871,8 +3178,10 @@ def load_config(path: Path) -> tuple[dict, list[dict]]:
         where = f"{path} [[days]] entry {i}"
         d = {k.replace("-", "_"): v for k, v in d.items()}
         url, p = d.get("url"), d.get("path")
-        if bool(url) == bool(p):
-            sys.exit(f"ERROR: {where} must have exactly one of 'url' (YouTube) or 'path' (local file)")
+        if not url and not p:
+            sys.exit(f"ERROR: {where} must have at least one of 'url' (YouTube) or "
+                     f"'path' (local file); with both, path= is processed as raw.mp4 and "
+                     f"url= is the YouTube reference for the realign check (viewer export)")
         if p and ("://" in p or re.fullmatch(r"[\w-]{11}", p)):
             sys.exit(f"ERROR: {where} 'path' looks like a YouTube URL/video ID ({p!r}) -- "
                      f"use 'url' for YouTube videos, 'path' only for local files")
@@ -2909,7 +3218,8 @@ def resolve_options(cli: argparse.Namespace, toml_globals: dict,
         sys.exit("ERROR: chunk_minutes must be a positive integer")
     max_chunk_seconds = chunk_minutes * 60
     for key in ("silence_dbfs", "silence_min_seconds", "chunk_silence_min_seconds",
-                "chunk_overlap_seconds", "align_search_seconds"):
+                "chunk_overlap_seconds", "align_search_seconds",
+                "realign_search_seconds", "realign_threshold_seconds"):
         v = opt[key]
         if isinstance(v, bool) or not isinstance(v, (int, float)):
             sys.exit(f"ERROR: {key} must be a number")
@@ -2927,6 +3237,17 @@ def resolve_options(cli: argparse.Namespace, toml_globals: dict,
         sys.exit("ERROR: align_samples must be a positive integer")
     if opt["align_search_seconds"] <= 0:
         sys.exit("ERROR: align_search_seconds must be positive")
+    if type(opt["realign_samples"]) is not int or opt["realign_samples"] < 1:
+        sys.exit("ERROR: realign_samples must be a positive integer")
+    if opt["realign_search_seconds"] <= 0:
+        sys.exit("ERROR: realign_search_seconds must be positive")
+    if opt["realign_threshold_seconds"] <= 0:
+        sys.exit("ERROR: realign_threshold_seconds must be positive")
+    if opt["yt_offset"] is not None:
+        v = opt["yt_offset"]
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            sys.exit("ERROR: yt_offset must be a number (seconds)")
+        opt["yt_offset"] = float(v)
     providers = toml_globals.get("providers", {})
     day_options = overrides or {}
     for stage in ("transcribe", "segment"):
@@ -2975,9 +3296,12 @@ def resolve_options(cli: argparse.Namespace, toml_globals: dict,
 
 
 def run_pipeline(opt: dict, source: dict, day_title: str | None,
-                 accts: list[Accounting] | None = None) -> None:
+                 accts: list[Accounting] | None = None,
+                 realign_failures: list[dict] | None = None) -> None:
     """Run all stages for one input video. day_title is set in config mode, where the
-    video is one pre-cut day and the segment stage must not guess days."""
+    video is one pre-cut day and the segment stage must not guess days. source has
+    url= and/or path=; when both are present, path= is the processing source
+    (raw.mp4) and url= is only the YouTube reference for the stage-6 realign check."""
     url, path = source.get("url"), source.get("path")
     if source.get("workdir"):
         workdir = Path(source["workdir"])
@@ -3000,10 +3324,11 @@ def run_pipeline(opt: dict, source: dict, day_title: str | None,
         accts.append(acct)
 
     if not opt["skip_download"]:
-        if url:
-            step_download(url, workdir, opt["height"] or None)
-        else:
+        if path:
+            # both url= and path=: the local raw is the processing source
             step_download_local(path, workdir, title=day_title)
+        else:
+            step_download(url, workdir, opt["height"] or None)
     else:
         log("download: skipped")
 
@@ -3050,16 +3375,27 @@ def run_pipeline(opt: dict, source: dict, day_title: str | None,
                   align_check=opt["align_check"], align_samples=opt["align_samples"],
                   align_search_seconds=opt["align_search_seconds"],
                   align_repair=opt["align_repair"])
+
+    if url and path:
+        # raw-sourced day with a YouTube reference: stage 6 realign check. It only
+        # ever feeds the viewer export; a failed check is collected, not fatal here.
+        if opt["skip_realign"]:
+            log("realign: skipped (--skip-realign); the viewer export is not "
+                "available for this raw-sourced day")
+        else:
+            step_realign(workdir, url, opt, day_title,
+                         realign_failures if realign_failures is not None else [])
     log(f"DONE. Outputs in {(workdir / 'out').resolve()}")
 
 
 def main() -> None:
     args = parse_args()
     accts: list[Accounting] = []
+    realign_failures: list[dict] = []
     try:
         if args.config:
-            if args.url:
-                sys.exit("ERROR: pass either a YouTube URL or --config, not both")
+            if args.url or args.raw_file:
+                sys.exit("ERROR: pass either a YouTube URL/--raw-file or --config, not both")
             toml_globals, days = load_config(args.config)
             if args.workdir is not None:  # in config mode --workdir is the workdir root
                 toml_globals = {**toml_globals, "workdir_root": str(args.workdir)}
@@ -3067,16 +3403,34 @@ def main() -> None:
                 opt = resolve_options(args, toml_globals, day["overrides"])
                 title = day["title"] or f"Day {i}"
                 log(f"=== day {i}/{len(days)}: {title} ({day['url'] or day['path']}) ===")
-                run_pipeline(opt, day, day_title=title, accts=accts)
+                run_pipeline(opt, day, day_title=title, accts=accts,
+                             realign_failures=realign_failures)
         else:
-            if not args.url:
-                sys.exit("ERROR: a YouTube URL/video ID is required without --config (see --help)")
+            if not args.url and not args.raw_file:
+                sys.exit("ERROR: a YouTube URL/video ID (or --raw-file) is required "
+                         "without --config (see --help)")
             opt = resolve_options(args, {})
-            run_pipeline(opt, {"url": args.url, "workdir": args.workdir}, day_title=None,
-                         accts=accts)
+            source: dict = {"url": args.url, "workdir": args.workdir}
+            if args.raw_file:
+                source["path"] = args.raw_file
+            run_pipeline(opt, source, day_title=None, accts=accts,
+                         realign_failures=realign_failures)
     finally:
         # report the total API usage after any command, even a failed one
         report_api_usage(accts)
+    if realign_failures:
+        # the raw and its YouTube upload differ by more than the threshold for
+        # these days: everything else was produced, but the viewer export stays
+        # disabled for them until a human vouches with a manual yt_offset
+        for f in realign_failures:
+            log(f"ERROR: realign check failed for day {f['day']!r} ({f['reason']}); "
+                f"recommended constant correction {f['correction']:+.3f}s "
+                f"(see {f['workdir']}/realign-report.txt)")
+        sys.exit(f"ERROR: raw and YouTube video differ by more than "
+                 f"{args.realign_threshold_seconds or 0.1}s for {len(realign_failures)} "
+                 f"day(s) -- all other outputs were produced, but the viewer export is "
+                 f"disabled for them. To enable it, put `yt_offset = <recommended>` "
+                 f"(printed above, per-day) into the [[days]] entry and re-run.")
 
 
 if __name__ == "__main__":

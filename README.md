@@ -80,6 +80,25 @@ YouTube → subtitles → hierarchical segmentation → cut videos with aligned 
    interpolated lag, so whatever residual the cut and the transcript leave is
    cancelled and reported (`out/align-report.txt`) instead of shipped. Disable with
    `--no-align-check`, or measure without rewriting the `.srt` with `--no-align-repair`.
+6. **realign** – only for days that have **both** a local raw (`path=`) and a YouTube
+   `url=`: the url is downloaded as `yt.mp4` and *checked* against `raw.mp4` (the raw
+   is always the processing source). At `--realign-samples` points (default 24) the
+   raw's loudness envelope is cross-correlated against the YouTube audio over
+   `±--realign-search-seconds` (default 30 s) and a 1 s frame burst is matched
+   independently for the picture, giving the constant offset `c` with
+   `yt_time = raw_time + c`. The two files are supposed to be the same recording, so
+   the check is strict: if `|c| > --realign-threshold-seconds` (default 0.1 s) or the
+   offset is not constant, the run **carries on but errors at the very end** and the
+   viewer export stays disabled for that day; the recommended constant is printed and
+   written to `workdir/realign-report.txt` / `realign.json` (cached, fingerprint-bound
+   to both files). Putting that constant into the config as `yt_offset = <c>` is the
+   human vouching for the pair: the measurement is skipped and the viewer works again.
+   When the check passes, the constant is applied to `segments.json`/`transcript.json`
+   and written as `segments-yt.json` / `transcript-yt.json` — used **only** by the
+   viewer export (the viewer plays the YouTube video and seeks to those timestamps);
+   every other output stays on the raw timeline. Days with only `url=` need no
+   realign (`raw.mp4` *is* the download); days with only `path=` support only the
+   YouTube export, not the viewer.
 
 ## Why the chunk boundaries follow silence
 
@@ -119,7 +138,12 @@ landed and cancels the residual.
   intermediates in the workdir: `transcript.json`, `raw.srt`,
   `transcript-coverage.txt`, `segments.json`, `keyframes.json`, `silences.json`,
   `segment-prompt.md`, `segment-raw-output.txt`, `pi-session.jsonl`,
-  `pi-transcript.json`
+  `pi-transcript.json`. For raw-sourced days with a `url=` (both `path=` and
+  `url=`), additionally: `yt.mp4` + `yt.info.json` (the YouTube reference),
+  `realign-report.txt` + `realign.json` (the stage-6 check), and
+  `segments-yt.json` + `transcript-yt.json` — the segments/transcript on the
+  **YouTube timeline** (raw times + the measured constant correction), used only
+  by the viewer export.
 
 ## API accounting
 
@@ -175,14 +199,24 @@ title = "Day 1"
 [[days]]
 path = "/data/event/day2.mp4"     # local file works too
 title = "Day 2"
+
+[[days]]                          # both: raw is processed, YouTube is the viewer ref
+path = "/recordings/day3-obs.mkv"
+url = "https://www.youtube.com/watch?v=DAY3_VIDEO_ID"
+title = "Day 3"
+# yt_offset = 0.042               # manual realign correction (see stage 6)
 ```
 
 ```sh
 uv run --script pipeline.py --config event.toml
 ```
 
-Each `[[days]]` entry must have exactly one of `url=` (YouTube) or `path=` (local
-file), plus an optional `title=` that names the day. Every video is processed in
+Each `[[days]]` entry must have at least one of `url=` (YouTube) or `path=` (local
+file), plus an optional `title=` that names the day. With **both**, `path=` is the
+processing source (`raw.mp4`) and `url=` is downloaded separately (`yt.mp4`) for the
+stage-6 realign check that feeds only the viewer export; a `path=`-only day has no
+YouTube video, so only the YouTube export (not the viewer) is supported for it.
+Every video is processed in
 its own workdir (`workdir_root/<slug(title)>`, or `workdir=` if given) and treated
 as exactly that one day — the segment stage never guesses days; the day only
 appears as context in the prompt and as a header in `chapters.txt`. Top-level TOML
@@ -201,6 +235,9 @@ Options: `--language en`, `--subs embed|burn|sidecar`, `--reencode`,
 `--skip-download/--skip-transcribe/--skip-segment/--skip-edit`, `--force-edit`,
 `--no-snap-keyframes`, `--align-samples`, `--align-search-seconds`,
 `--no-align-check`, `--no-align-repair`, `--sandbox auto|bwrap|none`,
+`--skip-realign`, `--realign-samples`, `--realign-search-seconds`,
+`--realign-threshold-seconds`, `--yt-offset SECONDS`, `--raw-file PATH`
+(single-video mode: process a local file, URL stays the viewer reference),
 `--mock-transcript`, `--mock-segments` (offline testing).
 See `--help`.
 
@@ -342,12 +379,21 @@ uv run --script publish_subseggo_viewer.py event.toml dist-site/ --title "PySciC
 `dist-site/` gets the bundled viewer plus `config.json` (`{"days": [{title,
 videoId, dir}]}`), `days/<slug>/{transcript.json, segments.json}` and the
 `out/chapters.txt` / sync / align reports per day, `api-usage.csv`, and a
-`manifest.json` audit trail. `--with-videos` also copies the cut mp4s + srt
-sidecars into `days/<slug>/videos/`; `--data-only` writes only the data files
-(into an already-built `viewer/dist`). Serve over http from any static host
-(`python3 -m http.server -d dist-site/` works); `?day=<index|title>` preselects a
-day. Days sourced from a local `path=` have no YouTube id — pass
-`--video-id <slug>=VIDEO_ID` for those.
+`manifest.json` audit trail (which records per day whether the exported timeline
+is the YouTube one and the correction applied). `--with-videos` also copies the
+cut mp4s + srt sidecars into `days/<slug>/videos/`; `--data-only` writes only the
+data files (into an already-built `viewer/dist`). Serve over http from any static
+host (`python3 -m http.server -d dist-site/` works); `?day=<index|title>`
+preselects a day. The viewer plays the YouTube video and seeks to the exported
+timestamps, so they must be in the YouTube timeline: for a day with both `path=`
+and `url=`, the realigned `segments-yt.json`/`transcript-yt.json` from the
+day's workdir are exported (the pipeline writes them when its realign check
+passes, or when a manual `yt_offset` is configured — if the check failed, this
+script errors and prints the recommended `yt_offset`); for a `url=`-only day the
+plain `segments.json`/`transcript.json` already are. A `path=`-only day (raw, no
+YouTube video) cannot be embedded — only the YouTube export supports it, and
+this script errors on such days. `--video-id <slug>=VIDEO_ID` overrides the
+day's video id.
 
 **YouTube** — `publish_youtube.py` uploads each day's kept segment videos
 (`out/<NN>-<slug>.mp4`, or the `subs-` variant when subtitles were embedded;

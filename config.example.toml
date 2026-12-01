@@ -14,6 +14,8 @@
 #   chunk_silence_min_seconds, chunk_overlap_seconds,
 #   silence_dbfs, silence_min_seconds, transcript_coverage_check,
 #   align_check, align_samples, align_search_seconds, align_repair,
+#   skip_realign, realign_samples, realign_search_seconds,
+#   realign_threshold_seconds, yt_offset,
 #   subs ("embed"|"burn"|"sidecar"), reencode, no_combined, pi_bin,
 #   skip_download, skip_transcribe, skip_segment, skip_edit, force_edit,
 #   no_snap_keyframes, sandbox ("auto"|"bwrap"|"none"), max_retries,
@@ -76,6 +78,28 @@ title = "Day 2"
 url = "https://www.youtube.com/watch?v=DAY3_VIDEO_ID"
 title = "Day 3"
 subs = "sidecar"                                         # per-day override of a global option
+
+# --- raw recording + its YouTube upload (both sources for one day) ------------
+# With BOTH path= and url=, the local raw is processed (raw.mp4) and the url is
+# downloaded separately (yt.mp4) for the stage-6 realign check: the constant
+# offset between the raw and YouTube timelines is measured (audio envelope +
+# frame bursts at realign_samples points, +/-realign_search_seconds) and must
+# stay within realign_threshold_seconds (0.1s) and be constant, else the run
+# errors at the end and the viewer export stays disabled for the day. When it
+# passes, segments-yt.json/transcript-yt.json (raw times + the constant) are
+# written and used ONLY by the viewer export. If the check fails, the
+# recommended constant is printed and written to the workdir's realign-report.txt;
+# putting it here manually (human-vouched: the two really are the same source)
+# skips the measurement and re-enables the viewer:
+# yt_offset = 0.042
+#
+# [[days]]
+# path = "/recordings/day1-obs.mkv"                      # processed as raw.mp4
+# url = "https://www.youtube.com/watch?v=DAY1_VIDEO_ID" # downloaded as yt.mp4, viewer reference
+# title = "Day 1"
+
+# A path=-only day (no url=) has no YouTube video to embed in the viewer, so only
+# the YouTube export (publish_youtube.py) is supported for it.
 
 # After the pipeline has run, publish from this same file:
 #   uv run --script publish_subseggo_viewer.py event.toml dist-site/
