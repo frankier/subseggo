@@ -1537,5 +1537,260 @@ class RealignWiringTests(unittest.TestCase):
             self.assertIn("viewer export is disabled", str(ctx.exception))
 
 
+class HtmlToMarkdownTests(unittest.TestCase):
+    PAGE = """<html><head><style>x{}</style></head><body>
+<nav><a href="/">home</a></nav>
+<article>
+<h1>Course</h1>
+<p>Intro with <a href="https://example.com/x">a link</a> and <strong>bold</strong>.</p>
+<section id="schedule">
+<h2>Schedule<a class="headerlink" href="#schedule">&#182;</a></h2>
+<p>Times are <em>tentative</em>.</p>
+<ul><li><p>Day 1</p><ul><li><p>09:50 Icebreakers</p></li><li><p>10:00 <a href="/intro/">Intro</a></p></li></ul></li></ul>
+<table><tr><th>Time</th><th>Topic</th></tr><tr><td>09:50</td><td>Icebreakers</td></tr></table>
+<pre>code  block</pre>
+</section>
+<section id="preparation"><h2>Preparation</h2><p>Install stuff.</p></section>
+</article></body></html>"""
+
+    def test_fragment_section_is_extracted_and_converted(self):
+        md = pipeline.html_to_markdown(self.PAGE, "https://x.test/page/#schedule")
+        self.assertIn("## Schedule", md)
+        self.assertIn("**bold**", pipeline.html_to_markdown(self.PAGE, "https://x.test/page/"))
+        self.assertIn("- Day 1\n  - 09:50 Icebreakers\n  - 10:00 [Intro](/intro/)", md)
+        self.assertIn("| Time | Topic |\n| --- | --- |\n| 09:50 | Icebreakers |", md)
+        self.assertIn("```\ncode  block\n```", md)
+        self.assertIn("*tentative*", md)
+        self.assertNotIn("Preparation", md)   # next same-level section is excluded
+        self.assertNotIn("home", md)          # nav skipped
+        self.assertNotIn("¶", md)             # Sphinx headerlink dropped
+
+    def test_heading_fragment_collects_until_next_same_level_heading(self):
+        html = ("<body><h2 id='a'>A</h2><p>one</p><h3>sub</h3><p>two</p>"
+                "<h2 id='b'>B</h2><p>three</p></body>")
+        md = pipeline.html_to_markdown(html, "https://x.test/#a")
+        self.assertIn("## A", md)
+        self.assertIn("one", md)
+        self.assertIn("### sub", md)
+        self.assertIn("two", md)
+        self.assertNotIn("three", md)
+
+    def test_missing_fragment_falls_back_to_main_content(self):
+        md = pipeline.html_to_markdown(self.PAGE, "https://x.test/page/#nope")
+        self.assertIn("# Course", md)
+        self.assertIn("## Schedule", md)
+        self.assertIn("## Preparation", md)  # whole article, not just one section
+
+    def test_no_fragment_uses_main_content(self):
+        md = pipeline.html_to_markdown(self.PAGE, "https://x.test/page/")
+        self.assertIn("# Course", md)
+        self.assertNotIn("home", md)
+
+
+class ScheduleFetchTests(unittest.TestCase):
+    URL = "https://x.test/event/#schedule"
+    HTML = ('<html><body><main><section id="schedule"><h2>Schedule</h2>'
+            '<ul><li><p>09:50 Icebreakers</p></li></ul></section>'
+            '<section id="other"><h2>Other</h2></section></main></body></html>')
+
+    def _get(self, html=HTML, status=200):
+        resp = mock.Mock(status_code=status)
+        resp.text = html
+        return mock.patch.object(pipeline.requests, "get", return_value=resp)
+
+    def test_download_extract_convert_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wd = Path(tmp)
+            with self._get() as get:
+                first = pipeline.fetch_schedule(self.URL, wd, max_retries=1)
+                self.assertEqual(get.call_count, 1)
+                second = pipeline.fetch_schedule(self.URL, wd, max_retries=1)
+                self.assertEqual(get.call_count, 1)  # served from the cache
+            self.assertIn("## Schedule", first["markdown"])
+            self.assertIn("- 09:50 Icebreakers", first["markdown"])
+            self.assertNotIn("Other", first["markdown"])
+            self.assertEqual(first["section"], "fragment")
+            self.assertEqual(first["url"], self.URL)
+            self.assertTrue((wd / "schedule.html").exists())
+            self.assertTrue((wd / "schedule.md").exists())
+            meta = json.loads((wd / "schedule.json").read_text())
+            self.assertEqual(meta["sha256"], first["sha256"])
+            self.assertEqual(second["markdown"], first["markdown"])
+
+    def test_url_change_redownloads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wd = Path(tmp)
+            with self._get() as get:
+                pipeline.fetch_schedule(self.URL, wd, max_retries=1)
+                pipeline.fetch_schedule("https://x.test/other/#schedule", wd, max_retries=1)
+                self.assertEqual(get.call_count, 2)
+
+    def test_failure_returns_none_and_does_not_crash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wd = Path(tmp)
+            with mock.patch.object(pipeline.requests, "get",
+                                   side_effect=pipeline.requests.RequestException("boom")):
+                self.assertIsNone(pipeline.fetch_schedule(self.URL, wd, max_retries=2))
+            self.assertFalse((wd / "schedule.md").exists())
+
+    def test_4xx_is_not_retried(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self._get(status=404) as get:
+                self.assertIsNone(pipeline.fetch_schedule(self.URL, Path(tmp), max_retries=3))
+                self.assertEqual(get.call_count, 1)
+
+    def test_truncation_cap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            html = ('<section id="schedule"><h2>Schedule</h2><p>' + "x" * 500 + "</p></section>")
+            with self._get(html=html):
+                got = pipeline.fetch_schedule(self.URL, Path(tmp), max_chars=100, max_retries=1)
+            self.assertTrue(got["truncated"])
+            self.assertLessEqual(len(got["markdown"]), 100 + 60)
+            self.assertIn("truncated", got["markdown"])
+
+
+class DiarizeTests(unittest.TestCase):
+    def _post(self, segments):
+        resp = mock.Mock(status_code=200)
+        resp.json.return_value = {"text": "t", "segments": segments,
+                                  "usage": {"prompt_audio_seconds": 20, "prompt_tokens": 4,
+                                            "completion_tokens": 6, "total_tokens": 10}}
+        return mock.patch.object(pipeline.requests, "post", return_value=resp)
+
+    def test_mistral_request_asks_for_diarization_and_keeps_speaker_ids(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mp3 = Path(tmp) / "c.mp3"
+            mp3.write_bytes(b"audio")
+            segs = [{"start": 0.0, "end": 5.0, "text": " hi", "speaker_id": "speaker_1"},
+                    {"start": 5.0, "end": 9.0, "text": " yo", "speaker_id": None}]
+            with self._post(segs) as post:
+                out, usage = pipeline.transcribe_chunk(mp3, "voxtral-small-transcribe-3", "en",
+                                                       "key", provider="mistral", diarize=True)
+            data = post.call_args.kwargs["data"]
+            self.assertEqual(data["diarize"], "true")
+            self.assertEqual(data["timestamp_granularities"], "segment")
+            self.assertEqual(out[0]["speaker_id"], "speaker_1")
+            self.assertIsNone(out[1]["speaker_id"])
+
+    def test_no_diarize_omits_the_flag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mp3 = Path(tmp) / "c.mp3"
+            mp3.write_bytes(b"audio")
+            with self._post([]) as post:
+                pipeline.transcribe_chunk(mp3, "m", None, "key", provider="mistral", diarize=False)
+            self.assertNotIn("diarize", post.call_args.kwargs["data"])
+
+    def test_openai_request_has_no_diarize_field(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mp3 = Path(tmp) / "c.mp3"
+            mp3.write_bytes(b"audio")
+            with self._post([{"start": 0, "end": 1, "text": "x"}]) as post:
+                pipeline.transcribe_chunk(mp3, "whisper-1", None, "key", provider="openai",
+                                          diarize=True)
+            self.assertNotIn("diarize", post.call_args.kwargs["data"])
+
+    def test_options_validate_diarize_and_schedule_url(self):
+        opt = pipeline.resolve_options(pipeline.parse_args([]), {})
+        self.assertIs(opt["diarize"], True)
+        self.assertIsNone(opt["schedule_url"])
+        opt = pipeline.resolve_options(pipeline.parse_args(["--no-diarize"]), {})
+        self.assertIs(opt["diarize"], False)
+        opt = pipeline.resolve_options(
+            pipeline.parse_args(["--schedule-url", "https://x.test/e/#schedule"]), {})
+        self.assertEqual(opt["schedule_url"], "https://x.test/e/#schedule")
+        with self.assertRaises(SystemExit):
+            pipeline.resolve_options(pipeline.parse_args(["--schedule-url", "ftp://x"]), {})
+        with self.assertRaises(SystemExit):
+            pipeline.resolve_options(pipeline.parse_args([]), {"diarize": "yes"})
+        # TOML global + per-day override
+        event, days = pipeline.load_config(_write_toml(
+            'schedule_url = "https://x.test/global/#schedule"\ndiarize = false\n'
+            '[[days]]\nurl = "aaaaaaaaaaa"\nschedule_url = "https://x.test/day/#s"\n'))
+        o = pipeline.resolve_options(pipeline.parse_args([]), event, days[0]["overrides"])
+        self.assertEqual(o["schedule_url"], "https://x.test/day/#s")
+        self.assertIs(o["diarize"], False)
+        o = pipeline.resolve_options(pipeline.parse_args([]), event)
+        self.assertEqual(o["schedule_url"], "https://x.test/global/#schedule")
+
+
+def _write_toml(text):
+    f = tempfile.NamedTemporaryFile("w", suffix=".toml", delete=False)
+    f.write(text)
+    f.close()
+    return Path(f.name)
+
+
+class SegmentPromptScheduleTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.workdir = self.dir / "work"
+        self.workdir.mkdir()
+        (self.workdir / "raw.info.json").write_text(json.dumps(
+            {"id": "x", "title": "t", "uploader": "u", "description": "d", "duration": 100}))
+
+    def _prompt(self, segments, schedule=None):
+        with mock.patch.object(pipeline, "probe_duration", return_value=100.0):
+            return pipeline.build_segment_prompt(self.workdir, segments, schedule=schedule)
+
+    def test_schedule_markdown_is_in_the_prompt_with_guidance(self):
+        schedule = {"url": "https://x.test/e/#schedule",
+                    "markdown": "## Schedule\n\n- 09:50 Icebreakers\n"}
+        prompt = self._prompt([{"start": 0.0, "end": 5.0, "text": "hi"}], schedule=schedule)
+        self.assertIn("EVENT SCHEDULE (downloaded from https://x.test/e/#schedule", prompt)
+        self.assertIn("- 09:50 Icebreakers", prompt)
+        self.assertIn("only a PLAN", prompt)
+        self.assertIn("source of truth", prompt)
+        self.assertIn("TITLES from this schedule", prompt)
+
+    def test_no_schedule_no_section(self):
+        prompt = self._prompt([{"start": 0.0, "end": 5.0, "text": "hi"}])
+        self.assertNotIn("EVENT SCHEDULE", prompt)
+
+    def test_speaker_labels_prefix_transcript_lines(self):
+        prompt = self._prompt([{"start": 3723.0, "end": 5.0, "text": "hello there",
+                                "speaker_id": "speaker_2"},
+                               {"start": 0.0, "end": 1.0, "text": "no speaker"}])
+        self.assertIn("[01:02:03] (speaker_2) hello there", prompt)
+        self.assertIn("[00:00:00] no speaker", prompt)
+
+    def test_step_segment_embeds_schedule_and_tracks_it_in_provenance(self):
+        (self.workdir / "transcript.json").write_text(json.dumps(
+            {"segments": [{"start": 0.0, "end": 10.0, "text": "hi"}]}))
+        acct = pipeline.Accounting(self.dir / "api-usage.csv", day="Day 1")
+        schedule = {"url": "https://x.test/e/#schedule", "markdown": "## Schedule\n\n- 09:50 X\n",
+                    "sha256": "abc", "chars": 20, "truncated": False, "section": "fragment"}
+
+        def fake_pi_run(cmd, **kw):
+            i = cmd.index("--session")
+            Path(cmd[i + 1]).write_text(make_session_jsonl())
+            out = '```json\n{"segments": [{"kind": "episode", "title": "ep", "start": 0, "end": 100,'
+            out += ' "sections": [{"kind": "content", "title": "c", "start": 0, "end": 100}]}]}\n```\n'
+            return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+
+        with mock.patch.object(pipeline, "probe_duration", return_value=100.0), \
+                mock.patch.object(pipeline, "pi_supports_effort", return_value=True), \
+                mock.patch.object(pipeline, "pi_supports_tools", return_value=True), \
+                mock.patch.object(pipeline, "fetch_schedule", return_value=schedule) as fetch, \
+                mock.patch.object(pipeline.subprocess, "run", side_effect=fake_pi_run):
+            data = pipeline.step_segment(self.workdir, "mistral/mistral-large-latest", "medium",
+                                         "pi", None, sandbox="none", acct=acct,
+                                         schedule_url="https://x.test/e/#schedule")
+        fetch.assert_called_once()
+        prompt = (self.workdir / "segment-prompt.md").read_text()
+        self.assertIn("- 09:50 X", prompt)
+        self.assertEqual(data["_cache"]["schedule_url"], "https://x.test/e/#schedule")
+        self.assertEqual(data["_cache"]["schedule_sha256"],
+                         pipeline.hashlib.sha256(schedule["markdown"].encode()).hexdigest())
+        # a cached run with the same schedule is skipped without calling pi again
+        with mock.patch.object(pipeline, "probe_duration", return_value=100.0), \
+                mock.patch.object(pipeline, "fetch_schedule", return_value=schedule), \
+                mock.patch.object(pipeline.subprocess, "run") as pi:
+            again = pipeline.step_segment(self.workdir, "mistral/mistral-large-latest", "medium",
+                                          "pi", None, sandbox="none",
+                                          schedule_url="https://x.test/e/#schedule")
+        pi.assert_not_called()
+        self.assertEqual(again, data)
+
+
 if __name__ == "__main__":
     unittest.main()

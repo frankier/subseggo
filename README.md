@@ -21,7 +21,12 @@ YouTube → subtitles → hierarchical segmentation → cut videos with aligned 
    follow silence*). Each chunk's transcript is then checked against its own audio
    (`transcript-coverage.txt`; `--no-transcript-coverage-check` disables). The
    default is **Voxtral-3-small** (`voxtral-small-transcribe-3`) with segment timestamps
-   → `transcript.json`, `raw.srt`, `transcript.txt`
+   → `transcript.json`, `raw.srt`, `transcript.txt`. With Mistral, **speaker
+   diarization** is on by default (`diarize=true`): every segment then carries a
+   `speaker_id` label (e.g. `speaker_1`; labels are assigned per chunk, so the same
+   label in two chunks is not guaranteed to be the same person), kept in
+   `transcript.json` and used to color the subtitles by speaker in the viewer
+   (`--no-diarize` disables; OpenAI Whisper has no diarization)
 3. **segment** – pipes the timestamped transcript to **`pi` in oneshot mode**
    (`pi --print --session <workdir>/agent-scratch/pi-session.jsonl --model
    mistral/mistral-large-latest --thinking medium`, plus `--effort medium` when the
@@ -49,6 +54,19 @@ YouTube → subtitles → hierarchical segmentation → cut videos with aligned 
    the beginning of a segment (a mid-GOP start would make the stream-copied cut
    begin at the *next* keyframe, dropping the segment start), and **forwards** to
    the next keyframe at the end of one so the tail is not cut off mid-GOP.
+   With `--schedule-url URL` (or `schedule_url = "..."` in the TOML), the pipeline
+   also downloads the event's schedule page (e.g.
+   `https://scicomp.aalto.fi/training/scip/python-for-scicomp-2026/#schedule`),
+   extracts the section the URL's `#fragment` points at (a `<section id=...>`, or a
+   heading plus everything up to the next same-level heading), converts it to
+   markdown with a small built-in HTML→markdown converter, and embeds it in the
+   prompt. The page is cached in the workdir (`schedule.html`/`.md`/`.json`, keyed
+   by URL + content hash), capped at 30 000 chars, and a failed download only warns
+   — the run continues without a schedule. The prompt tells the model to take the
+   **titles** from the schedule, but that the schedule is only a **plan**: what
+   happened in the video is the actual source of truth. Diarized transcripts also
+   prefix each prompt line with its `speaker_id`, so the model can tell speakers
+   apart.
 4. **edit** – cuts each output's kept ranges (everything except `break`/`off-air`
    nodes, at any level of the tree) straight out of
    `raw.mp4` with `-c copy`, rebases `raw.srt` onto the resulting timeline, and then
@@ -191,6 +209,7 @@ event (see `config.example.toml`):
 workdir_root = "work"
 language = "en"
 subs = "embed"
+schedule_url = "https://scicomp.aalto.fi/training/scip/python-for-scicomp-2026/#schedule"
 
 [[days]]
 url = "https://www.youtube.com/watch?v=DAY1_VIDEO_ID"
@@ -238,8 +257,10 @@ Options: `--language en`, `--subs embed|burn|sidecar`, `--reencode`,
 `--skip-realign`, `--realign-samples`, `--realign-search-seconds`,
 `--realign-threshold-seconds`, `--yt-offset SECONDS`, `--raw-file PATH`
 (single-video mode: process a local file, URL stays the viewer reference),
-`--mock-transcript`, `--mock-segments` (offline testing).
-See `--help`.
+`--mock-transcript`, `--mock-segments` (offline testing), `--no-diarize`
+(skip speaker diarization in transcription), `--schedule-url URL` (event
+schedule page whose `#fragment` section is converted to markdown and added to
+the segmentation prompt as a plan). See `--help`.
 
 ## Providers
 
@@ -384,7 +405,10 @@ is the YouTube one and the correction applied). `--with-videos` also copies the
 cut mp4s + srt sidecars into `days/<slug>/videos/`; `--data-only` writes only the
 data files (into an already-built `viewer/dist`). Serve over http from any static
 host (`python3 -m http.server -d dist-site/` works); `?day=<index|title>`
-preselects a day. The viewer plays the YouTube video and seeks to the exported
+preselects a day. When the transcript was diarized, the viewer colors each
+subtitle (text, speaker chip and left bar) by `speaker_id`, cycling an 8-color
+palette in order of first appearance — see `viewer/src/subtitles.ts`. The viewer
+plays the YouTube video and seeks to the exported
 timestamps, so they must be in the YouTube timeline: for a day with both `path=`
 and `url=`, the realigned `segments-yt.json`/`transcript-yt.json` from the
 day's workdir are exported (the pipeline writes them when its realign check

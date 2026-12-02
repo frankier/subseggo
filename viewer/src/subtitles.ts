@@ -1,13 +1,32 @@
 import type { Cue } from './types';
 import { activeIndex, el, fmtTime, stepTime } from './util';
 
+// Number of distinct speaker colors (matches the --spk-N variables in
+// styles.css); labels beyond the palette cycle back to the first colors.
+const SPEAKER_PALETTE_SIZE = 8;
+
+// Assigns each distinct speaker_id (order of first appearance) a palette slot;
+// the slot is exposed to CSS as the --spk variable so cue text, the speaker
+// chip and the left bar all share the speaker's color.
+function speakerSlots(cues: Cue[]): Map<string, number> {
+  const slots = new Map<string, number>();
+  for (const cue of cues) {
+    if (cue.speaker_id && !slots.has(cue.speaker_id)) {
+      slots.set(cue.speaker_id, slots.size % SPEAKER_PALETTE_SIZE);
+    }
+  }
+  return slots;
+}
+
 // Subtitle panel: scrollable cue list synced to playback, a prominent current
 // cue, prev/next buttons that jump the video between cues, and a follow toggle
 // that keeps the active cue scrolled into view. Cue timestamps are relative to
 // the current episode start and only shown while the user interacts with the
-// list (see the #cue-list:hover rules in styles.css).
+// list (see the #cue-list:hover rules in styles.css). Cues with a speaker_id
+// (diarized transcripts) are colored by speaker.
 export class SubtitleView {
   private cues: Cue[];
+  private slots: Map<string, number>;
   private rows: { li: HTMLLIElement; time: HTMLSpanElement }[] = [];
   private activeIdx = -1;
   private follow = true;
@@ -24,6 +43,7 @@ export class SubtitleView {
 
   constructor(cues: Cue[], onSeek: (t: number) => void) {
     this.cues = [...cues].sort((a, b) => a.start - b.start);
+    this.slots = speakerSlots(this.cues);
     this.onSeek = onSeek;
 
     this.listEl = document.getElementById('cue-list')!;
@@ -39,7 +59,14 @@ export class SubtitleView {
       li.tabIndex = 0;
       const time = el('span', 'cue-time', '');
       li.append(time);
-      if (cue.speaker_id) li.append(el('span', 'speaker', cue.speaker_id));
+      if (cue.speaker_id) {
+        const slot = this.slots.get(cue.speaker_id);
+        if (slot !== undefined) {
+          li.classList.add('has-speaker');
+          li.style.setProperty('--spk', `var(--spk-${slot})`);
+        }
+        li.append(el('span', 'speaker', cue.speaker_id));
+      }
       li.append(el('span', 'cue-text', cue.text.trim()));
       li.addEventListener('click', () => this.onSeek(cue.start));
       this.listEl.append(li);
@@ -90,7 +117,19 @@ export class SubtitleView {
     this.currentEl.replaceChildren();
     if (cue) {
       this.currentEl.append(el('span', 'cue-time', fmtTime(Math.max(0, cue.start - episodeStart))));
+      const slot = cue.speaker_id ? this.slots.get(cue.speaker_id) : undefined;
+      if (cue.speaker_id && slot !== undefined) {
+        this.currentEl.classList.add('has-speaker');
+        this.currentEl.style.setProperty('--spk', `var(--spk-${slot})`);
+        this.currentEl.append(el('span', 'speaker', cue.speaker_id));
+      } else {
+        this.currentEl.classList.remove('has-speaker');
+        this.currentEl.style.removeProperty('--spk');
+      }
       this.currentEl.append(document.createTextNode(cue.text.trim()));
+    } else {
+      this.currentEl.classList.remove('has-speaker');
+      this.currentEl.style.removeProperty('--spk');
     }
     this.posEl.textContent = cue ? `cue ${this.activeIdx + 1}/${this.cues.length}` : 'no cue';
     this.prevBtn.disabled = stepTime(this.cues, t, -1) === null;

@@ -68,7 +68,10 @@ config shape), e.g. `DATA_DIR=../work/my-video npm run bundle`.
   tooltip with `kind: title`, click to seek.
 - Transcript: prev/next cue buttons, cue timestamps relative to the episode start
   (only visible while hovering/focusing the list), and a Follow toggle (default
-  on) that keeps the active cue scrolled into view.
+  on) that keeps the active cue scrolled into view. Cues with a `speaker_id`
+  (diarized transcripts) are colored by speaker: text, speaker chip and left bar
+  share one of 8 palette colors (`--spk-0..7` in styles.css), assigned per
+  distinct `speaker_id` in order of first appearance (cycling after 8).
 - Segments tree: day > segment > section > subsection, durations in minutes
   (`<1 min` under a minute), foldable (sections with subsections too); refolds as
   playback moves so only the path to the current segment is expanded — that path

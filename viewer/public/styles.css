@@ -24,6 +24,15 @@
   --c-off-air-fg: #b8b8c0;
   --c-exercise-review: #5c2f52;
   --c-exercise-review-fg: #f5c9e8;
+  /* speaker palette for diarized subtitles (--spk-N), cycled per speaker_id */
+  --spk-0: #6ea8ff;
+  --spk-1: #f2b866;
+  --spk-2: #7dd8a0;
+  --spk-3: #e58fb1;
+  --spk-4: #b79bff;
+  --spk-5: #6fd3d0;
+  --spk-6: #f08c6a;
+  --spk-7: #cdd06f;
 }
 
 :root[data-theme="light"] {
@@ -52,6 +61,14 @@
   --c-off-air-fg: #333338;
   --c-exercise-review: #eec9e4;
   --c-exercise-review-fg: #7a1f6d;
+  --spk-0: #2f6bff;
+  --spk-1: #b26a00;
+  --spk-2: #1e7d46;
+  --spk-3: #b03a72;
+  --spk-4: #6a3fd4;
+  --spk-5: #0e7d7a;
+  --spk-6: #c2541e;
+  --spk-7: #6d8a00;
 }
 
 @media (prefers-color-scheme: light) {
@@ -77,6 +94,14 @@
     --c-exercise-fg: #7a1f6d;
     --c-break: #e2e2e2;
     --c-break-fg: #444444;
+    --spk-0: #2f6bff;
+    --spk-1: #b26a00;
+    --spk-2: #1e7d46;
+    --spk-3: #b03a72;
+    --spk-4: #6a3fd4;
+    --spk-5: #0e7d7a;
+    --spk-6: #c2541e;
+    --spk-7: #6d8a00;
   }
 }
 
@@ -248,6 +273,11 @@ button.subtle.on { color: var(--accent); border-color: var(--accent); }
 }
 #cue-list li:hover, #cue-list li:focus { background: var(--panel-2); outline: none; }
 #cue-list li.active { background: var(--active); border-left: 3px solid var(--accent); padding-left: 7px; }
+/* diarized cues: color the text, the speaker chip and the left bar by speaker
+   (the --spk variable is set per <li> from the speaker palette) */
+#cue-list li.has-speaker { border-left: 3px solid var(--spk); padding-left: 7px; }
+#cue-list li.has-speaker .cue-text { color: var(--spk); }
+#cue-list li.has-speaker .speaker { color: var(--spk); }
 /* cue timestamps are relative to the episode start and only visible while the
    user is interacting with the transcript */
 #cue-list .cue-time {
@@ -262,6 +292,8 @@ button.subtle.on { color: var(--accent); border-color: var(--accent); }
 #cue-list:hover .cue-time,
 #cue-list:focus-within .cue-time { opacity: 1; }
 #cue-list .speaker { color: var(--accent); font-size: 12px; white-space: nowrap; padding-top: 2px; }
+#current-cue .speaker { color: var(--spk, var(--accent)); font-size: 12px; margin-right: 8px; white-space: nowrap; }
+#current-cue.has-speaker { color: var(--spk); }
 
 .segments-header {
   display: flex;

@@ -33,6 +33,10 @@ edit stages are all cached/skipped automatically):
                    --chunk-overlap-seconds. Each chunk's transcript is compared with
                    its own audio (workdir/transcript-coverage.txt,
                    --no-transcript-coverage-check) so a drifting provider is reported.
+                   With Mistral, speaker diarization is on by default (diarize=true):
+                   each segment then carries a "speaker_id" label (labels are
+                   per-chunk), kept in transcript.json and used to color the viewer's
+                   subtitles (--no-diarize disables).
   3. segment     : `pi` oneshot (Mistral Large by default or OpenAI GPT-6.1 Terra,
                    medium effort) over the transcript,
                    run in a bubblewrap whitelist sandbox when available (--sandbox):
@@ -53,7 +57,11 @@ edit stages are all cached/skipped automatically):
                    subsections tree; "break"/"off-air" nodes are removed from the
                    outputs at any level; days are never guessed -- with --config each
                    video is one day given by the config entry's title, single-video
-                   runs get no day level)
+                   runs get no day level). With --schedule-url the event's schedule page
+                   is downloaded (cached in the workdir), the section linked by the
+                   URL's #fragment is converted to markdown and added to the prompt:
+                   titles should be taken from the schedule, but it is only a plan --
+                   what happened in the video is the source of truth)
   4. edit        : segments.json -> keyframe-exact cuts -> mp4 + rebased .srt
                    -> per-segment mp4 outputs with break/off-air parts removed
                       (at any level of the tree), plus the original mp4 with
@@ -161,6 +169,7 @@ import subprocess
 import sys
 import time
 import wave
+from html.parser import HTMLParser
 from pathlib import Path
 
 import requests
@@ -211,6 +220,9 @@ PI_MAX_ATTEMPTS = 10                       # total attempts of the segment pi on
 # edit outputs are deliberately NOT mounted into the sandbox, nor is anything
 # outside the workdir (the sibling workdirs of a --config event's other days, the
 # rest of the filesystem).
+# With --schedule-url the pipeline itself downloads the event's schedule page
+# (cached as workdir/schedule.html/.md/.json) and embeds the markdown of the
+# URL-fragment section in segment-prompt.md, so the sandbox needs no extra file.
 SEGMENT_SANDBOX_INPUTS = ["segment-prompt.md", "raw.info.json", "raw.mp4", "keyframes.json",
                           "silences.json", "transcript.json", "transcript.txt", "raw.srt"]
 # System trees mounted read-only into the sandbox so the agent can run its tools
@@ -224,6 +236,16 @@ USAGE_CSV_NAME = "api-usage.csv"
 USAGE_CSV_COLUMNS = ["timestamp", "day", "step", "detail", "model", "requests",
                      "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens",
                      "total_tokens", "audio_seconds", "cost_usd"]
+
+# Optional event schedule (--schedule-url): the page is downloaded once and
+# cached in the workdir (schedule.html + schedule.md + schedule.json, keyed by
+# URL + content hash), the URL-fragment section is converted to markdown and
+# added to the segment prompt as a plan (the video stays the source of truth).
+SCHEDULE_CACHE_VERSION = 1
+SCHEDULE_MAX_CHARS = 30000        # cap on the markdown handed to the segment agent
+SCHEDULE_FETCH_RETRIES = 3
+SCHEDULE_FETCH_TIMEOUT = 30
+SCHEDULE_UA = "subseggo (+https://github.com/frankier/subseggo)"
 
 
 def log(msg: str) -> None:
@@ -881,10 +903,13 @@ def extract_audio_chunk(raw_mp4: Path, start: float, dur: float, out: Path) -> N
 def transcribe_chunk(mp3: Path, model: str, language: str | None, api_key: str,
                      max_retries: int = 5, retry_base: float = 2.0,
                      retry_max: float = 120.0, timeout: int = 3600, *,
-                     provider: str = "mistral") -> tuple[list[dict], dict]:
+                     provider: str = "mistral", diarize: bool = True) -> tuple[list[dict], dict]:
     """POST one audio chunk to /v1/audio/transcriptions, retrying 5xx/429/network
     errors with exponential backoff + jitter. 4xx (other than 429) is fatal.
-    Returns (segments, usage) -- the API's usage dict (audio seconds + tokens)."""
+    Returns (segments, usage) -- the API's usage dict (audio seconds + tokens).
+    With provider=mistral and diarize=True the request asks for speaker
+    diarization (diarize=true, needs segment timestamps) and each returned
+    segment then carries a "speaker_id" label (e.g. "speaker_1", else null)."""
     if provider == "openai":
         if mp3.stat().st_size >= OPENAI_AUDIO_MAX_BYTES:
             sys.exit(f"ERROR: OpenAI audio upload {mp3.name} must be under 25 MB. "
@@ -892,9 +917,12 @@ def transcribe_chunk(mp3: Path, model: str, language: str | None, api_key: str,
         api_base = OPENAI_API_BASE
         data = {"model": model, "response_format": "verbose_json",
                 "timestamp_granularities[]": "segment"}
+        # Whisper has no diarization: segments come back without speaker_id.
     else:
         api_base = MISTRAL_API_BASE
         data = {"model": model, "timestamp_granularities": "segment", "stream": "false"}
+        if diarize:
+            data["diarize"] = "true"
     if language:
         data["language"] = language
     last_err = ""
@@ -1217,7 +1245,8 @@ def step_transcribe(workdir: Path, model: str, language: str | None,
                     silence_min_seconds: float = DEFAULT_SILENCE_MIN_SECONDS,
                     chunk_silence_min_seconds: float = DEFAULT_CHUNK_SILENCE_MIN_SECONDS,
                     chunk_overlap_seconds: float = DEFAULT_CHUNK_OVERLAP_SECONDS,
-                    coverage_check: bool = True) -> list[dict]:
+                    coverage_check: bool = True,
+                    diarize: bool = True) -> list[dict]:
     transcript_json = workdir / "transcript.json"
     raw_mp4 = workdir / "raw.mp4"
     source = mock_transcript if mock_transcript else raw_mp4
@@ -1227,7 +1256,7 @@ def step_transcribe(workdir: Path, model: str, language: str | None,
                 "silence_dbfs": float(silence_dbfs),
                 "silence_min_seconds": float(silence_min_seconds)}
     provenance = {"provider": provider, "model": model, "language": language,
-                  "mock": bool(mock_transcript), "chunking": chunking,
+                  "mock": bool(mock_transcript), "chunking": chunking, "diarize": bool(diarize),
                   "source": file_fingerprint(source) if source.exists() else None}
     if transcript_json.exists():
         cached = json.loads(transcript_json.read_text())
@@ -1247,6 +1276,9 @@ def step_transcribe(workdir: Path, model: str, language: str | None,
         api_key = os.environ.get(api_key_env)
         if not api_key:
             sys.exit(f"ERROR: {api_key_env} is not set (needed for /v1/audio/transcriptions)")
+        if provider == "openai" and diarize:
+            log("transcribe: WARNING OpenAI Whisper has no speaker diarization -- "
+                "segments will carry no speaker_id (the viewer shows no speaker colors)")
         duration = probe_duration(raw_mp4)
         silences = ensure_silence_cache(workdir, silence_dbfs, silence_min_seconds)
         chunks = build_audio_chunks(duration, silences, chunking["max_seconds"],
@@ -1279,7 +1311,8 @@ def step_transcribe(workdir: Path, model: str, language: str | None,
                 try:
                     raw_segs, usage = transcribe_chunk(
                         chunk, model, language, api_key, max_retries=max_retries,
-                        retry_base=retry_base, retry_max=retry_max, provider=provider)
+                        retry_base=retry_base, retry_max=retry_max, provider=provider,
+                        diarize=diarize)
                 finally:
                     chunk.unlink(missing_ok=True)
                 if provider == "openai" and not usage.get("seconds"):
@@ -1313,7 +1346,8 @@ def step_transcribe(workdir: Path, model: str, language: str | None,
     if len(kept) != len(segments):
         log(f"transcribe: dropped {len(segments) - len(kept)} degenerate segment(s) with end <= start")
     segments = kept
-    doc = {"model": model, "provider": provider, "segments": segments, "_cache": provenance}
+    doc = {"model": model, "provider": provider, "segments": segments,
+           "diarize": bool(diarize), "_cache": provenance}
     if total_usage:
         doc["usage"] = total_usage
         doc["cost_usd"] = round(transcribe_cost_usd(total_usage, provider), 6)
@@ -1322,9 +1356,342 @@ def step_transcribe(workdir: Path, model: str, language: str | None,
     (workdir / "transcript.txt").write_text(
         "\n".join(f"[{srt_ts(s['start'])[:8]}] {s['text'].strip()}" for s in segments))
     write_stage_json(transcript_json, doc)
+    speakers = sorted({str(s["speaker_id"]) for s in segments if s.get("speaker_id")})
     log(f"transcribe: {len(segments)} segments -> transcript.json, raw.srt, transcript.txt"
-        + (f" (usage {total_usage}, cost ${doc['cost_usd']:.4f})" if total_usage else ""))
+        + (f" (usage {total_usage}, cost ${doc['cost_usd']:.4f})" if total_usage else "")
+        + (f"; diarization labels: {', '.join(speakers)}" if speakers else ""))
     return segments
+
+
+# --------------------------------------------------------------------------- #
+# Optional event schedule: download the page given by --schedule-url (e.g.
+# https://scicomp.aalto.fi/training/scip/python-for-scicomp-2026/#schedule),
+# extract the section the URL's #fragment points at, convert it to markdown
+# (cached in the workdir), and add it to the segment prompt as a *plan* -- the
+# video itself stays the source of truth.
+# --------------------------------------------------------------------------- #
+
+class _HtmlNode:
+    """Minimal DOM node for the schedule-page parser: tag, attrs, children
+    (child _HtmlNodes or text strings) and parent."""
+    __slots__ = ("tag", "attrs", "children", "parent")
+
+    def __init__(self, tag: str, attrs: dict, parent: "_HtmlNode | None" = None):
+        self.tag = tag
+        self.attrs = attrs
+        self.children: list = []
+        self.parent = parent
+
+
+class _TreeBuilder(HTMLParser):
+    _VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link",
+             "meta", "param", "source", "track", "wbr"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.root = _HtmlNode("#root", {})
+        self.stack = [self.root]
+
+    def handle_starttag(self, tag, attrs):
+        node = _HtmlNode(tag, dict(attrs), self.stack[-1])
+        self.stack[-1].children.append(node)
+        if tag not in self._VOID:
+            self.stack.append(node)
+
+    def handle_startendtag(self, tag, attrs):
+        self.stack[-1].children.append(_HtmlNode(tag, dict(attrs), self.stack[-1]))
+
+    def handle_endtag(self, tag):
+        for i in range(len(self.stack) - 1, 0, -1):
+            if self.stack[i].tag == tag:
+                del self.stack[i:]
+                return
+
+    def handle_data(self, data):
+        if data:
+            self.stack[-1].children.append(data)
+
+
+def parse_html(html: str) -> _HtmlNode:
+    builder = _TreeBuilder()
+    builder.feed(html)
+    builder.close()
+    return builder.root
+
+
+def _find_by_id(node: _HtmlNode, frag: str) -> _HtmlNode | None:
+    for child in node.children:
+        if isinstance(child, _HtmlNode):
+            if child.attrs.get("id") == frag or child.attrs.get("name") == frag:
+                return child
+            found = _find_by_id(child, frag)
+            if found is not None:
+                return found
+    return None
+
+
+_HEADING_LEVELS = {"h1": 1, "h2": 2, "h3": 3, "h4": 4, "h5": 5, "h6": 6}
+_SKIP_TAGS = {"script", "style", "noscript", "template", "head", "svg", "nav"}
+
+
+def _main_content_nodes(root: _HtmlNode) -> list:
+    """The page's main content: <article>, [role=main], <main> or <body>."""
+    def find(pred, node):
+        for child in node.children:
+            if isinstance(child, _HtmlNode):
+                if pred(child):
+                    return child
+                r = find(pred, child)
+                if r is not None:
+                    return r
+        return None
+    for pred in (lambda n: n.tag == "article",
+                 lambda n: n.attrs.get("role") == "main",
+                 lambda n: n.tag == "main",
+                 lambda n: n.tag == "body"):
+        el = find(pred, root)
+        if el is not None:
+            return el.children
+    return root.children
+
+
+def select_page_section(root: _HtmlNode, url: str) -> list:
+    """The nodes of the page that belong to the URL's #fragment (e.g. #schedule):
+    the element carrying the id -- when it is a heading, that heading plus
+    everything after it up to the next heading of the same or higher level
+    (a Sphinx-style section); otherwise the element itself. Without a (found)
+    fragment: the page's main content."""
+    frag = url.split("#", 1)[1].strip() if "#" in url else ""
+    if frag:
+        el = _find_by_id(root, frag)
+        if el is not None:
+            level = _HEADING_LEVELS.get(el.tag)
+            if level is not None and el.parent is not None:
+                siblings = el.parent.children
+                out: list = [el]
+                for sib in siblings[siblings.index(el) + 1:]:
+                    if isinstance(sib, _HtmlNode) and _HEADING_LEVELS.get(sib.tag, 99) <= level:
+                        break
+                    out.append(sib)
+                return out
+            return [el]
+    return _main_content_nodes(root)
+
+
+def _inline(nodes: list) -> str:
+    """Inline markdown for a node list (text runs collapsed, links/emphasis kept)."""
+    out = []
+    for n in nodes:
+        if isinstance(n, str):
+            out.append(re.sub(r"\s+", " ", n))
+            continue
+        if n.tag in _SKIP_TAGS:
+            continue
+        inner = _inline(n.children)
+        tag = n.tag
+        if tag in ("strong", "b"):
+            if inner.strip():
+                out.append(f"**{inner.strip()}**")
+        elif tag in ("em", "i", "cite", "q"):
+            if inner.strip():
+                out.append(f"*{inner.strip()}*")
+        elif tag == "code":
+            if inner.strip():
+                out.append(f"`{inner.strip()}`")
+        elif tag == "a":
+            if "headerlink" in (n.attrs.get("class") or ""):
+                continue  # Sphinx permalink "¶" inside headings
+            href = n.attrs.get("href") or ""
+            if href and inner.strip():
+                out.append(f"[{inner.strip()}]({href})")
+            else:
+                out.append(inner)
+        elif tag == "img":
+            src = n.attrs.get("src") or ""
+            if src:
+                out.append(f"![{n.attrs.get('alt') or ''}]({src})")
+        elif tag == "br":
+            out.append("\n")
+        else:
+            out.append(inner)
+    return "".join(out)
+
+
+def _iter_tag(node: _HtmlNode, tag: str):
+    for c in node.children:
+        if isinstance(c, _HtmlNode):
+            if c.tag == tag:
+                yield c
+            yield from _iter_tag(c, tag)
+
+
+def _list_md(node: _HtmlNode, ordered: bool) -> str:
+    lines = []
+    i = 1
+    for child in node.children:
+        if isinstance(child, _HtmlNode) and child.tag == "li":
+            inline_parts: list[str] = []
+            nested: list[str] = []
+            for c in child.children:
+                if isinstance(c, _HtmlNode) and c.tag in ("ul", "ol"):
+                    nested.append(_list_md(c, c.tag == "ol"))
+                elif isinstance(c, _HtmlNode) and c.tag == "p":
+                    inline_parts.append(_inline(c.children).strip())
+                elif isinstance(c, str):
+                    t = re.sub(r"\s+", " ", c).strip()
+                    if t:
+                        inline_parts.append(t)
+                else:
+                    inline_parts.append(_inline([c]).strip())
+            marker = f"{i}. " if ordered else "- "
+            i += 1
+            block = marker + " ".join(p for p in inline_parts if p)
+            indent = " " * len(marker)
+            for nl in nested:
+                for line in nl.splitlines():
+                    block += "\n" + (indent + line if line else "")
+            lines.append(block)
+        elif isinstance(child, str):
+            t = re.sub(r"\s+", " ", child).strip()
+            if t:
+                lines.append((f"{i}. " if ordered else "- ") + t)
+                i += 1
+    return "\n".join(lines)
+
+
+def _table_md(node: _HtmlNode) -> str:
+    rows: list[list[str]] = []
+    for tr in _iter_tag(node, "tr"):
+        cells = [re.sub(r"\s+", " ", _inline(c.children)).strip().replace("|", "\\|")
+                 for c in tr.children if isinstance(c, _HtmlNode) and c.tag in ("td", "th")]
+        if cells:
+            rows.append(cells)
+    if not rows:
+        return ""
+    width = max(len(r) for r in rows)
+    rows = [r + [""] * (width - len(r)) for r in rows]
+    out = ["| " + " | ".join(rows[0]) + " |", "|" + "|".join([" --- "] * width) + "|"]
+    out += ["| " + " | ".join(r) + " |" for r in rows[1:]]
+    return "\n".join(out)
+
+
+def _blocks_md(nodes: list) -> str:
+    parts: list[str] = []
+    for n in nodes:
+        if isinstance(n, str):
+            t = re.sub(r"\s+", " ", n).strip()
+            if t:
+                parts.append(t)
+            continue
+        if n.tag in _SKIP_TAGS:
+            continue
+        tag = n.tag
+        if tag in _HEADING_LEVELS:
+            t = _inline(n.children).strip()
+            if t:
+                parts.append("#" * _HEADING_LEVELS[tag] + " " + t)
+        elif tag == "p":
+            t = _inline(n.children).strip()
+            if t:
+                parts.append(t)
+        elif tag in ("ul", "ol"):
+            t = _list_md(n, tag == "ol")
+            if t:
+                parts.append(t)
+        elif tag == "li":
+            t = _inline(n.children).strip()
+            if t:
+                parts.append("- " + t)
+        elif tag == "table":
+            t = _table_md(n)
+            if t:
+                parts.append(t)
+        elif tag == "pre":
+            code = "".join(c if isinstance(c, str) else _inline(c.children) for c in n.children)
+            parts.append("```\n" + code.strip("\n") + "\n```")
+        elif tag == "blockquote":
+            inner = _blocks_md(n.children).strip()
+            if inner:
+                parts.append("\n".join("> " + line for line in inner.splitlines()))
+        elif tag == "hr":
+            parts.append("---")
+        elif tag == "img":
+            src = n.attrs.get("src") or ""
+            if src:
+                parts.append(f"![{n.attrs.get('alt') or ''}]({src})")
+        else:
+            # containers and anything unknown: recurse (transparent)
+            parts.append(_blocks_md(n.children))
+    return "\n\n".join(p for p in parts if p)
+
+
+def html_to_markdown(html: str, url: str = "") -> str:
+    """Convert a webpage to markdown, keeping only the section the URL's
+    #fragment points at (or the main content when there is none)."""
+    root = parse_html(html)
+    md = _blocks_md(select_page_section(root, url))
+    md = re.sub(r"\n{3,}", "\n\n", md)
+    return md.strip() + "\n" if md.strip() else ""
+
+
+def fetch_schedule(url: str, workdir: Path, max_chars: int = SCHEDULE_MAX_CHARS,
+                   max_retries: int = SCHEDULE_FETCH_RETRIES) -> dict | None:
+    """Download the schedule page, extract the fragment section, convert it to
+    markdown. The raw HTML, the markdown and a meta file are cached in the
+    workdir (schedule.html/.md/.json), keyed by URL + content hash, so re-runs
+    do not re-download. Returns {"url", "markdown", "sha256", "chars",
+    "truncated", "section"} or None when the page cannot be fetched -- the
+    schedule is optional, so the run continues without it."""
+    workdir = Path(workdir)
+    meta_path, html_path, md_path = (workdir / "schedule.json", workdir / "schedule.html",
+                                     workdir / "schedule.md")
+    if meta_path.is_file() and html_path.is_file() and md_path.is_file():
+        try:
+            meta = json.loads(meta_path.read_text())
+            if (meta.get("version") == SCHEDULE_CACHE_VERSION and meta.get("url") == url
+                    and meta.get("sha256") == hashlib.sha256(html_path.read_bytes()).hexdigest()):
+                meta["markdown"] = md_path.read_text()
+                log(f"schedule: using cached {md_path.name} for {url}")
+                return meta
+        except (OSError, ValueError, json.JSONDecodeError):
+            pass  # corrupt cache: fall through and re-download
+    html = None
+    last_err = ""
+    for attempt in range(1, max_retries + 1):
+        try:
+            r = requests.get(url, headers={"User-Agent": SCHEDULE_UA},
+                             timeout=SCHEDULE_FETCH_TIMEOUT)
+            if r.status_code == 200:
+                html = r.text
+                break
+            last_err = f"HTTP {r.status_code}"
+            if r.status_code < 500:
+                break  # 4xx will not fix itself
+        except requests.RequestException as e:
+            last_err = f"network error: {e}"
+        if attempt < max_retries:
+            delay = min(30.0, 2.0 * 2 ** (attempt - 1)) + random.uniform(0, 1.0)
+            log(f"schedule: fetching {url} failed ({last_err}); retrying in {delay:.1f}s")
+            time.sleep(delay)
+    if html is None:
+        log(f"schedule: WARNING could not download {url} ({last_err}) -- "
+            f"continuing without the schedule")
+        return None
+    md = html_to_markdown(html, url)
+    truncated = False
+    if len(md) > max_chars:
+        md = md[:max_chars] + "\n\n... [schedule truncated to keep the prompt small]\n"
+        truncated = True
+    meta = {"version": SCHEDULE_CACHE_VERSION, "url": url,
+            "sha256": hashlib.sha256(html.encode("utf-8")).hexdigest(),
+            "chars": len(md), "truncated": truncated,
+            "section": "fragment" if "#" in url else "page"}
+    html_path.write_text(html)
+    md_path.write_text(md)
+    write_stage_json(meta_path, meta)
+    log(f"schedule: {url} -> {md_path.name} ({len(md)} chars of markdown, section: "
+        f"{meta['section']}" + (", truncated" if truncated else "") + ")")
+    return {**meta, "markdown": md}
 
 
 # --------------------------------------------------------------------------- #
@@ -1350,7 +1717,7 @@ Uploader: {uploader}
 Duration: {duration_hms} ({duration:.0f} seconds)
 Description (may contain the real chapter list):
 {description}
-
+{schedule_section}
 TRANSCRIPT (timestamps are in the original video):
 {transcript}
 
@@ -1455,7 +1822,8 @@ def fmt_hms(t: float) -> str:
 
 
 def build_segment_prompt(workdir: Path, segments: list[dict],
-                         day_title: str | None = None, sandboxed: bool = False) -> str:
+                         day_title: str | None = None, sandboxed: bool = False,
+                         schedule: dict | None = None) -> str:
     info = json.loads((workdir / "raw.info.json").read_text())
     duration = probe_duration(workdir / "raw.mp4")
     kf_ok = load_keyframe_cache(workdir / "keyframes.json", workdir / "raw.mp4") is not None
@@ -1519,13 +1887,29 @@ def build_segment_prompt(workdir: Path, segments: list[dict],
             "pi-session.jsonl, pi-transcript.json). Write ALL scratch files (frames, packet\n"
             "CSVs, helper scripts, your session file) into agent-scratch/ only."
         )
-    # compact transcript: [hh:mm:ss] text
+    # compact transcript: [hh:mm:ss] text (speaker labels, when the transcription
+    # was diarized, are kept as a prefix so the model can tell speakers apart)
     lines = []
     for s in segments:
         text = re.sub(r"\s+", " ", s["text"]).strip()
         if text:
-            lines.append(f"[{fmt_hms(s['start'])}] {text}")
+            spk = s.get("speaker_id")
+            prefix = f"({spk}) " if spk else ""
+            lines.append(f"[{fmt_hms(s['start'])}] {prefix}{text}")
     transcript = "\n".join(lines)
+    if schedule and schedule.get("markdown"):
+        schedule_section = (
+            f"EVENT SCHEDULE (downloaded from {schedule.get('url', '')}, converted to markdown):\n"
+            f"{schedule['markdown']}\n"
+            "Use the TITLES from this schedule for the segment/section/subsection titles "
+            "where they match what actually happens in the video. The schedule is only a "
+            "PLAN -- it may be tentative or outdated, and what happened in the video is the "
+            "actual source of truth: if the video deviates from the schedule (topics "
+            "skipped, merged, reordered, longer or shorter), follow the VIDEO and its "
+            "transcript, not the schedule.\n"
+        )
+    else:
+        schedule_section = ""
     if day_title is None:
         day_mode = ""
     else:
@@ -1538,6 +1922,7 @@ def build_segment_prompt(workdir: Path, segments: list[dict],
         )
     return SEGMENT_PROMPT.format(
         day_mode=day_mode, kf_note=kf_note, silence_note=silence_note, sandbox_note=sandbox_note,
+        schedule_section=schedule_section,
         title=info.get("title", ""), uploader=info.get("uploader", ""),
         duration=duration, duration_hms=fmt_hms(duration),
         description=(info.get("description") or "")[:8000],
@@ -1903,22 +2288,32 @@ def pi_failure_diagnostics(proc: subprocess.CompletedProcess,
 def step_segment(workdir: Path, model: str, effort: str, pi_bin: str,
                  mock_segments: Path | None, day_title: str | None = None,
                  sandbox: str = "auto", acct: Accounting | None = None, *,
-                 provider: str = "mistral") -> dict:
+                 provider: str = "mistral", schedule_url: str | None = None) -> dict:
     """Segment one video into a segments > sections > subsections tree. day_title
     (config mode only) is the day this video belongs to, given by the caller --
-    passed to the prompt as context; the model never guesses days."""
+    passed to the prompt as context; the model never guesses days. schedule_url
+    (optional) points at the event's schedule page; its linked section is
+    downloaded, converted to markdown and added to the prompt as a plan (the
+    video stays the source of truth)."""
     segments_json = workdir / "segments.json"
     transcript_json = workdir / "transcript.json"
     source = mock_segments if mock_segments else transcript_json
     source_bytes = source.read_bytes() if source.exists() else None
+    schedule = None
+    if schedule_url and not mock_segments:
+        schedule = fetch_schedule(schedule_url, workdir)
     provenance = {"provider": provider, "model": model, "effort": effort,
                   "day_title": day_title, "mock": bool(mock_segments),
                   "source_sha256": hashlib.sha256(source_bytes).hexdigest()
-                  if source_bytes is not None else None}
+                  if source_bytes is not None else None,
+                  "schedule_url": schedule_url,
+                  "schedule_sha256": (hashlib.sha256(schedule["markdown"].encode("utf-8")).hexdigest()
+                                      if schedule else None)}
     if segments_json.exists():
         cached = json.loads(segments_json.read_text())
         if cached.get("_cache") == provenance or (
-                "_cache" not in cached and not mock_segments and provider == "mistral"
+                "_cache" not in cached and not mock_segments and not schedule_url
+                and provider == "mistral"
                 and model == DEFAULT_SEGMENT_MODEL and effort == DEFAULT_EFFORT
                 and (source_bytes is None or "_cache" not in json.loads(source_bytes))):
             log("segment: segments.json matches, skipping")
@@ -1933,7 +2328,7 @@ def step_segment(workdir: Path, model: str, effort: str, pi_bin: str,
                                 else transcript_json.read_bytes())["segments"]
         will_sandbox = resolve_sandbox(sandbox)
         prompt = build_segment_prompt(workdir, transcript, day_title=day_title,
-                                      sandboxed=will_sandbox)
+                                      sandboxed=will_sandbox, schedule=schedule)
         prompt_file = workdir / "segment-prompt.md"
         prompt_file.write_text(prompt)
         log(f"segment: prompt is {len(prompt)} chars -> {prompt_file}")
@@ -2997,6 +3392,8 @@ BUILTIN_DEFAULTS = {
     "yt_offset": None,
     "mock_transcript": None,
     "mock_segments": None,
+    "diarize": True,
+    "schedule_url": None,
 }
 
 PATH_KEYS = {"mock_transcript", "mock_segments"}
@@ -3115,6 +3512,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                     help="testing: JSON file with {'segments': [...]} instead of API call")
     ap.add_argument("--mock-segments", type=Path, default=None,
                     help="testing: JSON file with the intermediate segments format")
+    ap.add_argument("--no-diarize", dest="diarize", action="store_false", default=None,
+                    help="do not ask the transcription provider for speaker diarization "
+                         "(Mistral sends no diarize=true, so segments carry no speaker_id "
+                         "and the viewer shows no speaker colors; default: on)")
+    ap.add_argument("--schedule-url", default=None, metavar="URL",
+                    help="optional event schedule page, e.g. "
+                         "https://scicomp.aalto.fi/training/scip/python-for-scicomp-2026/#schedule -- "
+                         "downloaded (cached in the workdir), the section linked by the "
+                         "#fragment converted to markdown, and added to the segmentation "
+                         "prompt as a plan; titles should come from it, but the video is "
+                         "the source of truth")
     return ap.parse_args(argv)
 
 
@@ -3248,6 +3656,14 @@ def resolve_options(cli: argparse.Namespace, toml_globals: dict,
         if isinstance(v, bool) or not isinstance(v, (int, float)):
             sys.exit("ERROR: yt_offset must be a number (seconds)")
         opt["yt_offset"] = float(v)
+    if not isinstance(opt["diarize"], bool):
+        sys.exit("ERROR: diarize must be true or false")
+    su = opt["schedule_url"]
+    if su is not None:
+        if not isinstance(su, str) or not re.match(r"^https?://", su.strip()):
+            sys.exit(f"ERROR: schedule_url must be an http(s) URL, optionally with a "
+                     f"#fragment naming the section (e.g. .../page/#schedule), got {su!r}")
+        opt["schedule_url"] = su.strip()
     providers = toml_globals.get("providers", {})
     day_options = overrides or {}
     for stage in ("transcribe", "segment"):
@@ -3347,14 +3763,16 @@ def run_pipeline(opt: dict, source: dict, day_title: str | None,
                         silence_min_seconds=opt["silence_min_seconds"],
                         chunk_silence_min_seconds=opt["chunk_silence_min_seconds"],
                         chunk_overlap_seconds=opt["chunk_overlap_seconds"],
-                        coverage_check=opt["transcript_coverage_check"])
+                        coverage_check=opt["transcript_coverage_check"],
+                        diarize=opt["diarize"])
     else:
         log("transcribe: skipped")
 
     if not opt["skip_segment"]:
         data = step_segment(workdir, opt["segment_model"], opt["effort"],
                             opt["pi_bin"], opt["mock_segments"], day_title=day_title,
-                            sandbox=opt["sandbox"], acct=acct, provider=opt["segment_provider"])
+                            sandbox=opt["sandbox"], acct=acct, provider=opt["segment_provider"],
+                            schedule_url=opt["schedule_url"])
     else:
         log("segment: skipped")
         data = None

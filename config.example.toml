@@ -20,12 +20,28 @@
 #   skip_download, skip_transcribe, skip_segment, skip_edit, force_edit,
 #   no_snap_keyframes, sandbox ("auto"|"bwrap"|"none"), max_retries,
 #   retry_base_seconds, retry_max_seconds, mock_transcript, mock_segments,
-#   workdir_root
+#   diarize, schedule_url, workdir_root
 
 workdir_root = "work"   # per-day workdirs are created under this dir
 height = 1080
 language = "en"
 subs = "embed"
+
+# --- speaker diarization ----------------------------------------------------
+# Mistral transcription asks for speaker diarization by default (diarize=true):
+# every transcript segment then carries a "speaker_id" label (e.g. "speaker_1";
+# labels are per transcription chunk), which the viewer uses to color the
+# subtitles by speaker. Whisper (OpenAI) has no diarization.
+# diarize = true            # set false (or pass --no-diarize) to disable
+
+# --- event schedule -----------------------------------------------------------
+# Optional link to the event's schedule page. The page is downloaded once
+# (cached in each day's workdir as schedule.html/.md/.json), the section the
+# URL's #fragment points at (e.g. #schedule) is converted to markdown, and that
+# markdown is added to the segmentation prompt: titles should be taken from the
+# schedule, but the schedule is only a plan -- what happened in the video is the
+# actual source of truth.
+# schedule_url = "https://scicomp.aalto.fi/training/scip/python-for-scicomp-2026/#schedule"
 
 # --- transcription chunking -------------------------------------------------
 # Chunks are cut at silences, never through them: a provider compresses a long

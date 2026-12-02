@@ -26,7 +26,7 @@ class H(BaseHTTPRequestHandler):
         global count
         count += 1
         length = int(self.headers.get("Content-Length", 0))
-        self.rfile.read(length)  # consume multipart body
+        payload = self.rfile.read(length)  # consume multipart body
         if count <= FAIL_FIRST or (FAIL_FILE and os.path.exists(FAIL_FILE)):
             body = b"<!DOCTYPE html><html>520 origin error</html>"
             self.send_response(520)
@@ -36,12 +36,17 @@ class H(BaseHTTPRequestHandler):
             self.wfile.write(body)
             print(f"req {count}: -> 520 (FAIL_FIRST/FAIL_FILE)", flush=True)
             return
+        # mimic Mistral diarization: when the request asks for diarize=true,
+        # label the segments with speaker ids (null otherwise)
+        speaker = b'name="diarize"' in payload and b"true" in payload
         body = json.dumps({
             "model": "voxtral-small-transcribe-3",
             "text": "hello world from mock chunk.",
             "segments": [
-                {"start": 0.0, "end": 10.0, "text": " hello", "speaker_id": None},
-                {"start": 10.0, "end": 20.0, "text": " world from mock chunk.", "speaker_id": None},
+                {"start": 0.0, "end": 10.0, "text": " hello",
+                 "speaker_id": "speaker_1" if speaker else None},
+                {"start": 10.0, "end": 20.0, "text": " world from mock chunk.",
+                 "speaker_id": "speaker_2" if speaker else None},
             ],
             "usage": {"prompt_audio_seconds": 20, "prompt_tokens": 4,
                       "total_tokens": 10, "completion_tokens": 6,
